@@ -1,0 +1,6 @@
+{
+  "name": "arshin-bot",
+  "language": "python",
+  "entrypoint": "main.py",
+  "requirements": "requirements.txt"
+}
