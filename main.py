@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
-"""
-Бот MAX -> ФГИС "АРШИН".
-Сценарий: меню (Сведения о поверке СИ / Госреестр СИ) -> экран ввода данных
-через запятую -> кнопки "Найти" / "Назад" -> поиск в АРШИНе -> выдача результатов.
-Авторизация MAX: заголовок Authorization (токен НЕ передаётся в URL).
-"""
+# Бот MAX -> ФГИС "АРШИН".
+# Сценарий: меню (Сведения о поверке СИ / Госреестр СИ) -> экран ввода данных
+# через запятую -> кнопки "Найти"/"Назад" -> поиск в АРШИНе -> выдача результатов.
+# Авторизация MAX: заголовок Authorization (токен НЕ передаётся в URL).
 
 import os
 import re
@@ -12,9 +10,8 @@ import time
 import json
 import asyncio
 import logging
-import calendar
 import ssl
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import aiohttp
 
@@ -27,7 +24,7 @@ def _ctx_unverified():
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
-def _ctx_seclevel(level: int):
+def _ctx_seclevel(level):
     try:
         ctx = _ctx_unverified()
         ctx.set_ciphers("DEFAULT@SECLEVEL=%d" % level)
@@ -54,7 +51,6 @@ log = logging.getLogger("arshin-bot")
 
 if not TOKEN:
     log.error("ОШИБКА: не задан MAX_BOT_TOKEN — ожидание...")
-    # не выходим: платформа перезапускает процесс, токен мог появиться позже
     while not TOKEN:
         time.sleep(30)
         TOKEN = os.getenv("MAX_BOT_TOKEN", "")
@@ -63,7 +59,7 @@ if not TOKEN:
 # Клиент Bot API MAX — всегда без строгой проверки сертификата
 # ----------------------------------------------------------------------------
 class MaxClient:
-    def __init__(self, token: str):
+    def __init__(self, token):
         self.base = MAX_API
         self.headers = {"Authorization": token}
 
@@ -132,12 +128,13 @@ async def run_probes():
                 d = await r.json()
                 ip = d.get("ip"); country = d.get("country", "?"); org = d.get("org", "?")
     except Exception as e:
-        log.info("[PROBE] публичный IP узнать не удалось: %s", type(e).__name__)
+        log.info("[PROBE] публичный IP узнать не удалось: %s: %s", type(e).__name__, e)
     if ip:
         log.info("[PROBE] публичный IP контейнера: %s (%s), хостер: %s", ip, country, org)
     try:
+        loop = asyncio.get_event_loop()
         t0 = time.monotonic()
-        infos = await asyncio.get_running_loop().getaddrinfo("fgis.gost.ru", 443)
+        infos = await loop.getaddrinfo("fgis.gost.ru", 443)
         addr = infos[0][4][0] if infos else "?"
         log.info("[PROBE] DNS ок за %.1f с: fgis.gost.ru -> %s", time.monotonic() - t0, addr)
     except Exception as e:
@@ -145,8 +142,8 @@ async def run_probes():
         return
     try:
         t0 = time.monotonic()
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection("fgis.gost.ru", 443), timeout=10)
+        fut = loop.open_connection("fgis.gost.ru", 443)
+        reader, writer = await asyncio.wait_for(fut, timeout=10)
         log.info("[PROBE] TCP 443 ок за %.1f с — соединение с АРШИН установлено",
                  time.monotonic() - t0)
         writer.close()
@@ -225,147 +222,188 @@ def _err_of(resp):
         return resp.get("error") or ""
     return ""
 
-def type_variants(t):
-    """Варианты написания типа для поиска: «рмт79» -> РМТ 79 / РМТ-79 / РМТ79."""
-    if not t:
-        return []
-    t = (t or "").strip().upper().replace("Ё", "Е")
-    t = re.sub(r"\s+", " ", t)
-    m = re.match(r"^([А-ЯA-Z]+)[\-\s]*(\d+([/-]\d+)?)$", t)
-    if m:
-        prefix, tail = m.group(1), m.group(2)
-        seen = []
-        for v in (f"{prefix} {tail}", f"{prefix}-{tail}", f"{prefix}{tail}"):
-            if v not in seen:
-                seen.append(v)
-        return seen
-    return [t]
-
-_MONTH_NAMES = {
-    "янв": 1, "фев": 2, "мар": 3, "апр": 4, "май": 5, "мая": 5,
-    "июн": 6, "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12,
+# ----------------------------------------------------------------------------
+# Нормализация значений поиска
+# ----------------------------------------------------------------------------
+MONTHS = {
+    "январь": 1, "января": 1, "февраль": 2, "февраля": 2, "март": 3, "марта": 3,
+    "апрель": 4, "апреля": 4, "май": 5, "мая": 5, "июнь": 6, "июня": 6,
+    "июль": 7, "июля": 7, "август": 8, "августа": 8, "сентябрь": 9, "сентября": 9,
+    "октябрь": 10, "октября": 10, "ноябрь": 11, "ноября": 11, "декабрь": 12, "декабря": 12,
 }
 
-def _clean_date_str(s):
-    s = (s or "").strip().lower()
-    s = re.sub(r"[.,;]+$", "", s)
-    s = re.sub(r"\s*г(од|ода)?\.?\s*$", "", s).strip()
-    return s
-
-def expand_date(s):
-    """Дата в диапазон start/end (ISO). Понимает: дд.мм.гггг, гггг-мм-дд,
-    мм.гггг, гггг, «2023 г.», «ноябрь 2023». Возвращает ("", ""), если не распознано."""
-    s = _clean_date_str(s)
-    if not s:
-        return "", ""
-    if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", s):
-        try:
-            d = datetime.strptime(s, "%d.%m.%Y")
-            return d.strftime("%Y-%m-%d"), d.strftime("%Y-%m-%d")
-        except ValueError:
-            return "", ""
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
-        return s, s
-    m = re.fullmatch(r"(\d{1,2})\.(\d{4})", s)
+def type_variants(t):
+    # "рмт79" / "РМТ 79" / "РМТ-79" -> ["РМТ 79", "РМТ-79", "РМТ79"]
+    t = re.sub(r"\s+", " ", (t or "").strip()).upper().replace("Ё", "Е")
+    if not t:
+        return []
+    m = re.fullmatch(r"([А-ЯA-Z]+)[\s\-]?(\d[\dA-Z]*)", t)
     if m:
+        letters, digits = m.group(1), m.group(2)
+        base = [f"{letters} {digits}", f"{letters}-{digits}", f"{letters}{digits}"]
+        seen, out = set(), []
+        for v in base:
+            if v not in seen:
+                seen.add(v)
+                out.append(v)
+        return out
+    return [t]
+
+def parse_date_range(s):
+    # -> (start_iso, end_iso, display) либо None
+    s = (s or "").strip().lower().replace("г.", " ").replace("год", " ").replace("г,", " ")
+    s = re.sub(r"\s+", " ", s).strip(" .,")
+    if not s:
+        return None
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+        try:
+            d = datetime.strptime(s, fmt)
+            iso = d.strftime("%Y-%m-%d")
+            return iso, iso, d.strftime("%d.%m.%Y")
+        except ValueError:
+            continue
+    m = re.fullmatch(r"(\d{1,2})\.(\d{4})", s)
+    if m and 1 <= int(m.group(1)) <= 12:
         mo, y = int(m.group(1)), int(m.group(2))
-        if 1 <= mo <= 12:
-            last = calendar.monthrange(y, mo)[1]
-            return f"{y}-{mo:02d}-01", f"{y}-{mo:02d}-{last:02d}"
+        a = datetime(y, mo, 1)
+        b = (datetime(y + (mo == 12), 1 if mo == 12 else mo + 1, 1) - timedelta(days=1))
+        return a.strftime("%Y-%m-%d"), b.strftime("%Y-%m-%d"), f"{m.group(1)}.{m.group(2)}"
+    m = re.fullmatch(r"([а-яё]+)\s+(\d{4})", s)
+    if m and m.group(1) in MONTHS:
+        mo, y = MONTHS[m.group(1)], int(m.group(2))
+        a = datetime(y, mo, 1)
+        b = (datetime(y + (mo == 12), 1 if mo == 12 else mo + 1, 1) - timedelta(days=1))
+        return a.strftime("%Y-%m-%d"), b.strftime("%Y-%m-%d"), f"{m.group(1)} {m.group(2)}"
     m = re.fullmatch(r"(19|20)\d{2}", s)
     if m:
-        y = s
-        return f"{y}-01-01", f"{y}-12-31"
-    m = re.match(r"([а-яё]+)\s+((19|20)\d{2})$", s)
-    if m:
-        mo = _MONTH_NAMES.get(m.group(1)[:3])
-        if mo:
-            y = m.group(2)
-            last = calendar.monthrange(int(y), mo)[1]
-            return f"{y}-{mo:02d}-01", f"{y}-{mo:02d}-{last:02d}"
-    return "", ""
+        y = int(s)
+        return f"{y}-01-01", f"{y}-12-31", f"{y} год (весь)"
+    return None
 
-def date_label(s):
-    """Человекочитаемая подпись распознанной даты."""
-    start, end = expand_date(s)
-    if not start:
-        return s or "—"
-    if start == end:
-        return datetime.strptime(start, "%Y-%m-%d").strftime("%d.%m.%Y")
-    if start[5:] == "01-01" and end[5:] == "12-31":
-        return f"{start[:4]} год (весь)"
-    return f"{datetime.strptime(start, '%Y-%m-%d').strftime('%m.%Y')} (месяц)"
+def _looks_like_date(s):
+    return parse_date_range(s) is not None
 
+def _looks_like_regnum(s):
+    s = (s or "").strip()
+    if "-" in s:
+        return bool(re.fullmatch(r"\d{4,7}-\d{1,3}", s))
+    return bool(re.fullmatch(r"\d{5,7}", s))
+
+_ORG_FORM = re.compile(
+    r"\b(ПАО|ОАО|ООО|АО|ЗАО|ФГУП|ФБУП|ФГБУ|ФГБУН|ФБУ|НИИ|ГНЦ|ЦСМ)\b", re.IGNORECASE)
+
+_TYPE_RE = re.compile(r"^[А-ЯЁа-яёA-Za-z][А-ЯЁа-яёA-Za-z\d\s\-\./]{0,15}$")
+
+def _is_type_like(v):
+    # код типа: "РМТ 79", "рмт79", "ТМ", "АМВУ-1", "СВК-15"
+    v = (v or "").strip()
+    if not v or len(v) > 20:
+        return False
+    letters = re.sub(r"[^А-ЯЁа-яёA-Za-z]", "", v)
+    if len(letters) < 2:
+        return False
+    if any(c.isdigit() for c in v) or "-" in v:
+        if _looks_like_date(v) or _looks_like_regnum(v):
+            return False
+        return bool(_TYPE_RE.fullmatch(v))
+    return v.isupper() and len(v) <= 6
+
+def _is_name_like(v):
+    v = (v or "").strip()
+    if not v or _is_type_like(v) or _looks_like_date(v) or _looks_like_regnum(v):
+        return False
+    if _ORG_FORM.search(v):
+        return False
+    return bool(re.search(r"[а-яёa-z]", v))
+
+# ----------------------------------------------------------------------------
+# Поиски
+# ----------------------------------------------------------------------------
 async def search_vri(data):
-    """Каскад поисков по реестру поверок."""
     last_err = ""
-    d_start, d_end = expand_date(data.get("дата", ""))
+    num = (data.get("зав№") or "").strip()
+    num_digits = re.sub(r"\D", "", num)
+    variants = type_variants(data.get("тип") or "") if data.get("тип") else [None]
+    org = data.get("поверитель")
+    d1, d2 = data.get("дата_начало"), data.get("дата_конец")
+    year = d1[:4] if d1 else None
 
-    def with_dates(extra):
-        params = {"rows": 20}
-        params.update(extra)
-        if d_start:
-            params["verification_date_start"] = d_start
-        if d_end:
-            params["verification_date_end"] = d_end
-        return params
+    def base_params(mod, with_dates=True):
+        p = {"rows": 20}
+        if num:
+            p["mi_number"] = num
+        if mod:
+            p["mi_modification"] = mod
+        if org:
+            p["org_title"] = org
+        if with_dates and d1 and d2:
+            p["verification_date_start"] = d1
+            p["verification_date_end"] = d2
+        elif with_dates and year:
+            p["year"] = year
+        return p
 
-    base = {}
-    if data.get("зав№"):
-        base["mi_number"] = data["зав№"]
-    if data.get("поверитель"):
-        base["org_title"] = data["поверитель"]
-
-    # 1) атрибутивный поиск: по каждому варианту написания типа,
-    #    сначала с датами, затем без
-    variants = type_variants(data.get("тип", "")) if data.get("тип") else [None]
     results = []
-    if base or data.get("тип"):
-        for tv in variants:
-            p = dict(base)
-            if tv:
-                p["mi_modification"] = tv
-            if not p:
-                continue
-            for use_dates in (True, False):
-                q = with_dates(p) if use_dates else p
-                resp = await arshin_get("/eapi/vri", q)
+    # 1) атрибутивный поиск: варианты типа, с датами и без
+    if num or variants[0] or org:
+        for mod in variants:
+            for with_dates in (True, False):
+                resp = await arshin_get("/eapi/vri", base_params(mod, with_dates))
                 results = _items_of(resp)
                 if results:
-                    return results, ""
+                    break
                 last_err = _err_of(resp)
+            if results:
+                break
 
-    # 2) страховка: только по зав.№, без типа и дат
-    if not results and data.get("зав№"):
-        resp = await arshin_get("/eapi/vri", {"rows": 20, "mi_number": data["зав№"]})
-        results = _items_of(resp)
-        if results:
-            return results, ""
-        last_err = _err_of(resp)
+    # 2) только по зав. № (без типа/организации)
+    if not results and num:
+        for with_dates in (True, False):
+            p = {"rows": 20, "mi_number": num}
+            if with_dates and d1 and d2:
+                p["verification_date_start"] = d1
+                p["verification_date_end"] = d2
+            elif with_dates and year:
+                p["year"] = year
+            resp = await arshin_get("/eapi/vri", p)
+            results = _items_of(resp)
+            if results:
+                break
+            last_err = _err_of(resp)
 
-    # 3) полнотекстовый поиск по зав.№
-    if not results and data.get("зав№"):
-        resp = await arshin_get("/eapi/vri", {"search": data["зав№"], "rows": 20})
-        results = _items_of(resp)
-        if results:
-            return results, ""
-        last_err = _err_of(resp)
+    # 3) полнотекстовый поиск по зав. №
+    if not results and num:
+        for yr in ([year, None] if year else [None]):
+            p = {"search": num, "rows": 20}
+            if yr:
+                p["year"] = yr
+            resp = await arshin_get("/eapi/vri", p)
+            results = _items_of(resp)
+            if results:
+                break
+            last_err = _err_of(resp)
 
-    # 4) полнотекстовый по типу/наименованию
-    if not results:
+    # 4) полнотекстовый по типу/наименованию — ТОЛЬКО если зав№ не задан
+    if not results and not num:
         for q in (data.get("тип"), data.get("наименование")):
             if not q:
                 continue
             resp = await arshin_get("/eapi/vri", {"search": q, "rows": 20})
             results = _items_of(resp)
             if results:
-                return results, ""
+                break
             last_err = _err_of(resp)
 
-    return [], last_err
+    # 5) жёсткий фильтр по точному зав. №
+    hidden = 0
+    if num and num_digits:
+        kept = [it for it in results
+                if re.sub(r"\D", "", str(it.get("mi_number") or "")) == num_digits]
+        hidden = len(results) - len(kept)
+        results = kept
+    return results, ("" if results else last_err), hidden
 
 async def search_mit(data):
-    """Госреестр типов: только полнотекстовый search."""
     last_err = ""
     for key in ("госреестр", "тип", "наименование", "производитель"):
         q = data.get(key)
@@ -384,17 +422,18 @@ def fmt_date(s):
     except Exception:
         return s or "—"
 
+def _score(it, data):
+    blob = json.dumps(it, ensure_ascii=False).lower()
+    return sum(1 for v in data.values() if v and str(v).lower() in blob)
+
+def _dt_key(it):
+    for k in ("verification_date", "valid_date"):
+        if it.get(k):
+            return str(it[k])
+    return ""
+
 def sort_results(items, data):
-    blob_hay = {k: (v or "").strip().lower() for k, v in data.items()}
-    def score(it):
-        blob = json.dumps(it, ensure_ascii=False).lower()
-        return sum(1 for v in blob_hay.values() if v and v in blob)
-    def dt(it):
-        for k in ("verification_date", "valid_date"):
-            if it.get(k):
-                return str(it[k])
-        return ""
-    return sorted(items, key=lambda it: (-score(it), dt(it)), reverse=True)[:RESULTS_LIMIT]
+    return sorted(items, key=lambda it: (-_score(it, data), _dt_key(it)))
 
 def vri_card(it):
     vri_id = it.get("vri_id") or it.get("id") or ""
@@ -403,7 +442,7 @@ def vri_card(it):
         "—" * 24,
         f"Зав. №: {it.get('mi_number') or '—'}",
         f"Тип: {it.get('mi_modification') or '—'}",
-        f"Наименование: {it.get('mi_title') or '—'}",
+        f"Наименование: {it.get('mi_title') or it.get('mit_title') or '—'}",
         f"Поверитель: {it.get('org_title') or '—'}",
         f"Дата поверки: {fmt_date(it.get('verification_date') or '')}",
         f"Действительна до: {fmt_date(it.get('valid_date') or '')}",
@@ -416,7 +455,10 @@ def vri_card(it):
     if num:
         lines.append(f"№ свидетельства: {num}")
     if vri_id:
-        lines.append(f"[Запись о поверке]({ARSHIN_BASE}/cm/results/1/{vri_id})")
+        # постоянная ссылка: cm/results/{номер записи}; индекс "1-" не пишется,
+        # для старых записей (до 25.07.2020) индекс "2-" сохраняется
+        ref = vri_id.split("-", 1)[-1] if str(vri_id).startswith("1-") else str(vri_id)
+        lines.append(f"[Запись о поверке]({ARSHIN_BASE}/cm/results/{ref})")
     return "\n".join(lines)
 
 def mit_card(it):
@@ -428,8 +470,7 @@ def mit_card(it):
         f"Наименование: {it.get('mi_title') or it.get('title') or '—'}",
         f"Производитель: {it.get('manufacturer') or it.get('mi_manufacturer') or '—'}",
     ]
-    if reg:
-        lines.append(f"[Карточка типа]({ARSHIN_BASE}/cm/er/it/{reg})")
+    # прямых публичных ссылок на карточку типа в АРШИНе нет — не даём битую ссылку
     return "\n".join(lines)
 
 # ----------------------------------------------------------------------------
@@ -453,58 +494,112 @@ FIELD_ALIASES = {
     "регномер": "госреестр", "номер": "госреестр",
 }
 
-def _looks_like_date(s):
-    s = _clean_date_str(s)
-    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y", "%m.%Y"):
-        try:
-            datetime.strptime(s, fmt)
-            return True
-        except ValueError:
-            continue
-    return False
-
-def _looks_like_year(s):
-    s = _clean_date_str(s)
-    return bool(re.fullmatch(r"(19|20)\d{2}", s))
-
-def _looks_like_regnum(s):
-    s = (s or "").strip()
-    if "-" in s:
-        return bool(re.fullmatch(r"\d{4,7}-\d{1,3}", s))
-    return bool(re.fullmatch(r"\d{5,7}", s))
-
-def _looks_like_type_code(v):
-    """Похоже на код типа: РМТ79, АМВУ-1, ТМ-2, РДЦ 100 — но не «манометр»."""
-    v = (v or "").strip().upper().replace("Ё", "Е")
-    if not v:
-        return False
-    if re.match(r"^[А-ЯA-Z]{2,}[\-\s]?\d+([/-]\d+)?$", v):
-        return True
-    return bool(re.search(r"\d", v)) and len(v.split()) == 1
-
-def _type_like(v):
-    """Похоже на тип СИ: код с цифрами (РМТ 79, АМВУ-1) или краткое сокращение (ТМ, АМУ)."""
-    v = (v or "").strip().upper().replace("Ё", "Е")
-    if not v:
-        return False
-    if re.match(r"^[А-ЯA-Z]+\s?\d+([/-]\d+)?$", v):
-        return True
-    if len(v) <= 12 and re.match(r"^[А-ЯA-Z][А-ЯA-Z\- ]+$", v):
-        return True
-    return False
-
-_ORG_FORM = re.compile(r"^(ПАО|ОАО|ООО|АО|ЗАО|ФГУП|ФГБУ|ФГБУН|ФБУ|ФГАУ|ФГБОУ|ФГАОУ|НИИ|ГНЦ|ЦСМ)\b", re.IGNORECASE)
-
 def _strip_prefix(val, field):
-    # срезаем "зав№", "тип", "год" и т.п., случайно попавшие в значение
     pref = re.sub(r"[^\w№а-яА-ЯёЁ\- ]", "", field).strip()
     m = re.match(r"^\s*([А-Яа-яёЁ]{2,15}(?:№|\.)?\s+)(.+)$", val)
     if m and _norm(m.group(1)) == _norm(pref):
         return m.group(2).strip()
     return val
 
+def _smart_fix(result, fields):
+    has = lambda f: f in fields
+
+    # 1) даты — в своё поле
+    if has("дата") and "дата" not in result:
+        for f, val in list(result.items()):
+            if f != "дата" and val and _looks_like_date(val):
+                result["дата"] = val
+                del result[f]
+                break
+
+    # 2) № госреестра — в своё поле
+    if has("госреестр") and "госреестр" not in result:
+        for f, val in list(result.items()):
+            if f != "госреестр" and val and _looks_like_regnum(val):
+                result["госреестр"] = val
+                del result[f]
+                break
+
+    # 3) год выпуска — в своё поле
+    if has("год выпуска") and "год выпуска" not in result:
+        for f, val in list(result.items()):
+            if f not in ("дата", "год выпуска") and val and re.fullmatch(r"(19|20)\d{2}", val.strip()):
+                result["год выпуска"] = val
+                del result[f]
+                break
+
+    # 4) организации — в поверитель/производитель (с обменом, если поле занято числом)
+    org_field = "поверитель" if has("поверитель") else ("производитель" if has("производитель") else None)
+    if org_field:
+        if not result.get(org_field):
+            for f, val in list(result.items()):
+                if val and _ORG_FORM.search(val):
+                    result[org_field] = val
+                    del result[f]
+                    break
+        elif not _ORG_FORM.search(result.get(org_field) or ""):
+            for f, val in list(result.items()):
+                if f != org_field and val and _ORG_FORM.search(val):
+                    old = result.get(org_field)
+                    result[org_field] = val
+                    del result[f]
+                    if old and f not in result:
+                        result[f] = old
+                    break
+
+    # 5) тип-подобные значения из чужих полей -> тип
+    if has("тип"):
+        if not result.get("тип"):
+            for f in ("зав№", "наименование"):
+                v = result.get(f)
+                if v and _is_type_like(v):
+                    result["тип"] = v
+                    del result[f]
+                    break
+        elif not _is_type_like(result.get("тип") or ""):
+            for f in ("зав№", "наименование"):
+                v = result.get(f)
+                if v and _is_type_like(v):
+                    old_t = result["тип"]
+                    result[f], result["тип"] = old_t, v
+                    break
+
+    # 6) чистые цифры -> зав№ (из наименования, затем из типа; с обменом при занятом зав№)
+    if has("зав№"):
+        if not result.get("зав№"):
+            for f in ("наименование", "тип"):
+                v = result.get(f)
+                if v and re.fullmatch(r"[\d\s\-/]{2,}", v.strip()):
+                    result["зав№"] = v
+                    del result[f]
+                    break
+        else:
+            v1 = result["зав№"]
+            if not re.fullmatch(r"[\d\s\-/]{2,}", v1.strip()):
+                for f in ("наименование", "тип"):
+                    v = result.get(f)
+                    if v and re.fullmatch(r"[\d\s\-/]{2,}", v.strip()):
+                        result[f], result["зав№"] = v1, v
+                        break
+
+    # 7) фраза в типе -> наименование
+    if has("тип") and has("наименование"):
+        t = result.get("тип")
+        if t and not _is_type_like(t) and not result.get("наименование"):
+            result["наименование"] = t
+            del result["тип"]
+
+    # 8) наименование, застрявшее в зав№
+    if has("наименование") and not result.get("наименование"):
+        v = result.get("зав№")
+        if v and _is_name_like(v):
+            result["наименование"] = v
+            del result["зав№"]
+
+    return result
+
 def parse_input(raw, fields):
-    raw = raw.strip().strip("·").strip()
+    raw = (raw or "").strip().strip("·").strip()
     result = {}
     has_colon = any(":" in c for c in raw.split(","))
     if has_colon:
@@ -521,10 +616,9 @@ def parse_input(raw, fields):
                         if _norm(f) == _norm(key):
                             target = f
                             break
-                if target and val and val != "-":
+                if target in fields and val and val != "-":
                     result[target] = val
             else:
-                # ключ без двоеточия: "зав№ 123456"
                 m = re.match(r"^([А-Яа-яёЁ]{2,15}(?:№|\.)?)\s+(.+)$", chunk)
                 if m:
                     target = FIELD_ALIASES.get(_norm(m.group(1)))
@@ -539,87 +633,19 @@ def parse_input(raw, fields):
         parts = [p.strip() for p in raw.split(",")]
         for f, val in zip(fields, parts):
             val = _strip_prefix(val, f)
-            if val not in ("", "-"):
+            if val:
                 result[f] = val
-
-    # умные поправки: значения, попавшие не в свои поля.
-    # Порядок важен: сначала полные даты, потом № госреестра, потом годы,
-    # потом распределение тип/наименование.
-    for f, val in list(result.items()):
-        if val and _looks_like_date(val) and f != "дата" and "дата" in fields:
-            if "дата" not in result:
-                result["дата"] = val
-            del result[f]
-    if "госреестр" in fields:
-        for f, val in list(result.items()):
-            if val and f != "госреестр" and _looks_like_regnum(val) and "госреестр" not in result:
-                result["госреестр"] = val
-                del result[f]
-    for f, val in list(result.items()):
-        if val and f != "зав№" and _looks_like_year(val) and "год выпуска" in fields:
-            if "год выпуска" not in result:
-                result["год выпуска"] = val
-            del result[f]
-    # четырёхзначный год без поля "год выпуска" -> это дата поверки (год)
-    for f, val in list(result.items()):
-        if val and f != "зав№" and _looks_like_year(val) and "год выпуска" not in fields:
-            if "дата" not in result:
-                result["дата"] = val
-            del result[f]
-    # наименование/тип с формой организации -> в "поверитель" (VRI)
-    # или "производитель" (MIT/Госреестр), если поле свободно
-    org_target = None
-    if "поверитель" in fields and not result.get("поверитель"):
-        org_target = "поверитель"
-    elif "производитель" in fields and not result.get("производитель"):
-        org_target = "производитель"
-    if org_target:
-        for f in ("наименование", "тип"):
-            v = (result.get(f) or "").strip()
-            if v and _ORG_FORM.search(v):
-                result[org_target] = v
-                del result[f]
-                break
-    # значение в "тип", не похожее на тип (наименование) -> в "наименование", если то пусто
-    if "наименование" in fields and not result.get("наименование"):
-        v = (result.get("тип") or "").strip()
-        if v and not _type_like(v):
-            result["наименование"] = v
-            del result["тип"]
-    # однословное значение в "наименование", похожее на КОД типа
-    # (РДЦ-100, РМТ79, АМВУ-1) -> в "тип", если тип пуст.
-    # Обычные слова («манометр») остаются в наименовании.
-    if "тип" in fields and not result.get("тип"):
-        v = (result.get("наименование") or "").strip()
-        if v and " " not in v and _looks_like_type_code(v):
-            result["тип"] = v
-            del result["наименование"]
-    # перепутанные местами тип (буквы) и зав.№ (цифры)
-    if "зав№" in fields and "тип" in fields:
-        v1, v2 = result.get("зав№"), result.get("тип")
-        if v1 and v2 and not any(ch.isdigit() for ch in v1) and v2.replace("-", "").isdigit():
-            result["зав№"], result["тип"] = v2, v1
-    # цифры остались в "тип", когда "зав№" пуст
-    if "зав№" in fields and "тип" in fields:
-        v1, v2 = result.get("зав№"), result.get("тип")
-        if not v1 and v2 and v2.replace("-", "").isdigit():
-            result["зав№"] = v2
-            del result["тип"]
-    return result
+    return _smart_fix(result, fields)
 
 def normalize(data):
     out = dict(data)
     if out.get("зав№"):
         out["зав№"] = re.sub(r"^\s*зав\.?\s*№?\s*", "", out["зав№"], flags=re.IGNORECASE).strip()
-    if out.get("тип"):
-        # регистр не важен при поиске; приводим к верхнему для аккуратности вывода
-        out["тип"] = out["тип"].strip().upper().replace("Ё", "Е")
-    if out.get("наименование"):
-        out["наименование"] = out["наименование"].strip()
-    if out.get("поверитель"):
-        out["поверитель"] = out["поверитель"].strip()
-    if out.get("производитель"):
-        out["производитель"] = out["производитель"].strip()
+    if out.get("дата"):
+        dr = parse_date_range(out["дата"])
+        out.pop("дата")
+        if dr:
+            out["дата_начало"], out["дата_конец"], out["дата_текст"] = dr
     if out.get("год выпуска"):
         y = out["год выпуска"].strip()
         if y.isdigit() and len(y) == 2:
@@ -633,9 +659,8 @@ MODE_NONE, MODE_INPUT = 0, 1
 user_state = {}
 
 BLANK = ("введите известные данные СИ через запятую (минимум 2 поля), "
-         "неизвестные — пропустите запятой:\n{fields}\n\n"
-         "Пример: {example}\n"
-         "Дата: можно полную (03.11.2026), месяц (11.2026) или только год (2026).")
+         "неизвестные — пропустите запятой:\n{fields}\n\nПример: {example}\n"
+         "Дату можно писать с точностью до года или месяца: 2024, 11.2024, ноябрь 2024")
 
 def form_text(fields):
     return BLANK.format(fields=", ".join(fields), example=", ".join(fields))
@@ -647,9 +672,18 @@ def kbd(form_msg_id, ready):
         {"type": "link", "text": "Назад", "url": CHANNEL_URL},
     ]]
 
-def result_text(items, kind):
-    header = "Результаты поиска (ФГИС «АРШИН»):\n"
-    cards = [vri_card(it) if kind == "vri" else mit_card(it) for it in items]
+def result_text(items, kind, data=None):
+    total = len(items)
+    sorted_items = sort_results(items, data or {})
+    if total > RESULTS_LIMIT:
+        header = (f"Найдено записей: {total}. Выданы первые {RESULTS_LIMIT} — "
+                  "стоит уточнить дополнительные данные (тип, дату, поверителя), "
+                  "чтобы сузить поиск:\n\n")
+        shown = sorted_items[:RESULTS_LIMIT]
+    else:
+        header = "Результаты поиска (ФГИС «АРШИН»):\n"
+        shown = sorted_items
+    cards = [vri_card(it) if kind == "vri" else mit_card(it) for it in shown]
     return header + "\n".join(cards)
 
 MENU_KBD = [[
@@ -683,16 +717,14 @@ async def handle_text(client, chat_id, text):
                               kbd(st.get("form_msg_id", ""), False))
             return
         st["data"] = data
-        # подпись даты — с расшифровкой диапазона, если введён только год/месяц
-        summary = []
-        for k, v in data.items():
-            if k == "дата":
-                summary.append(f"{k}: {date_label(v)}")
-            else:
-                summary.append(f"{k}: {v}")
+        data_disp = dict(data)
+        if data_disp.get("дата"):
+            dr = parse_date_range(data_disp["дата"])
+            if dr:
+                data_disp["дата"] = dr[2]
+        summary = "; ".join(f"{k}: {v}" for k, v in data_disp.items())
         await client.send(chat_id,
-                          f"Распознано: {'; '.join(summary)}\n"
-                          "Нажмите «✅ Найти» для запуска поиска.",
+                          f"Распознано: {summary}\nНажмите «✅ Найти» для запуска поиска.",
                           kbd(st.get("form_msg_id", ""), True))
         return
     await show_menu(client, chat_id)
@@ -710,18 +742,23 @@ async def handle_callback(client, chat_id, payload):
         data = normalize(st["data"])
         await client.send(chat_id, "Ищу в ФГИС «АРШИН»…")
         if kind == "vri":
-            items, err = await search_vri(data)
+            items, err, hidden = await search_vri(data)
         else:
             items, err = await search_mit(data)
+            hidden = 0
         if not items:
             msg = "Ничего не нашлось, уточните пожалуйста данные"
             if err:
                 msg += f"\nПричина: {err}"
+            if hidden:
+                num = data.get("зав№") or ""
+                msg += (f"\nСервер вернул {hidden} записей по другим полям, но точный "
+                        f"зав. № {num} среди них не найден.")
             await client.send(chat_id, msg,
                               [[{"type": "callback", "text": "Заполнить форму заново",
                                  "payload": f"menu:{kind}"}]])
             return
-        await client.send(chat_id, result_text(sort_results(items, data), kind))
+        await client.send(chat_id, result_text(items, kind, data))
 
 # ----------------------------------------------------------------------------
 # Главный цикл
@@ -729,7 +766,6 @@ async def handle_callback(client, chat_id, payload):
 async def main():
     client = MaxClient(TOKEN)
     me = None
-    # не выходим при сбое /me — ждём сеть
     while not isinstance(me, dict):
         me = await client._request("GET", "/me")
         if not isinstance(me, dict):
