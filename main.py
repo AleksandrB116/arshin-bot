@@ -1,1079 +1,925 @@
 # -*- coding: utf-8 -*-
 """
-Бот MAX -> ФГИС "АРШИН".
-Сценарий: закреплённая стартовая форма в канале -> диплинк ?start=vri|mit ->
-личный диалог -> форма ввода -> поиск в АРШИНе -> результаты -> автоочистка.
-Прямые обращения без канала обслуживаются только для владельца (OWNER_ID).
-Счётчик обращений хранится в файле и восстанавливается из закреплённой формы.
-Авторизация MAX: заголовок Authorization (токен НЕ передаётся в URL).
-"""
+Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX).
 
+Возможности:
+- поиск записей о поверке (/eapi/vri) и типов СИ в Госреестре (/eapi/mit);
+- стартовая форма в канале (диплинки, публикация и закрепление автоматически);
+- счётчик обращений к боту (в закреплённой форме канала);
+- доступ только через канал (личный чат владельца и запуск по диплинку);
+- автоочистка личного чата: бот удаляет свои сообщения по таймеру;
+- точный фильтр по зав. №, локальное уточнение по наименованию/поверителю;
+- честный счётчик найденного, варианты написания типа, даты с точностью до года/месяца/дня.
+
+Переменные окружения (Bothhost -> Environment):
+  MAX_BOT_TOKEN     - токен бота (обязателен)
+  OWNER_ID          - user_id владельца (личный чат работает без канала)
+  CHANNEL_CHAT_ID   - chat_id канала (необязательно: можно положиться на bot_added)
+  BOT_USERNAME      - username бота для диплинков (по умолчанию se15184085_bot)
+  CHANNEL_LINK      - ссылка на канал (по умолчанию https://max.ru/channel_metrology_ru)
+  CLEANUP_MINUTES   - минуты до автоочистки (по умолчанию 15)
+"""
+import asyncio
+import json
+import logging
 import os
 import re
+import socket
+import sys
 import time
-import json
-import asyncio
-import logging
-import ssl
-from datetime import datetime, timedelta
+from datetime import date
+from urllib.parse import quote
 
-import aiohttp
+API = "https://botapi.max.ru"
+FGIS = "https://fgis.gost.ru/fundmetrology"
+TOKEN = (os.environ.get("MAX_BOT_TOKEN") or "").strip()
+OWNER_ID = int((os.environ.get("OWNER_ID") or "0").strip() or "0")
+CHANNEL_ENV = (os.environ.get("CHANNEL_CHAT_ID") or "").strip()
+BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "se15184085_bot").strip()
+CHANNEL_LINK = (os.environ.get("CHANNEL_LINK") or "https://max.ru/channel_metrology_ru").strip()
+CLEANUP_MIN = float((os.environ.get("CLEANUP_MINUTES") or "15").strip() or "15")
+RESULTS_LIMIT = 10          # сколько карточек выдавать (было 5)
+PAGE_ROWS = 20              # размер страницы запроса к АРШИНУ
+HERE = os.path.dirname(os.path.abspath(__file__))
+COUNTER_FILE = os.path.join(HERE, "counter.json")
+CHANNEL_FILE = os.path.join(HERE, "channel.json")
 
-# ----------------------------------------------------------------------------
-# SSL-контексты
-# ----------------------------------------------------------------------------
-def _ctx_unverified():
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 
-def _ctx_seclevel(level):
+log = logging.getLogger("bot")
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s INFO %(message)s",
+                    datefmt="%Y-%m-%d %H:%M:%S")
+
+# ---------------------------------------------------------------- утилиты MAX
+
+def api_url(path, **params):
+    params = {k: v for k, v in params.items() if v not in (None, "")}
+    params.setdefault("access_token", TOKEN)
+    qs = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
+    return f"{API}{path}?{qs}"
+
+
+def log_json(obj, limit=2000):
     try:
-        ctx = _ctx_unverified()
-        ctx.set_ciphers("DEFAULT@SECLEVEL=%d" % level)
-        return ctx
+        s = json.dumps(obj, ensure_ascii=False)
     except Exception:
-        return _ctx_unverified()
+        s = str(obj)
+    return s if len(s) <= limit else s[:limit] + "…"
 
-_INSECURE_SSL_CTX = _ctx_unverified()
 
-# ----------------------------------------------------------------------------
-# Конфигурация
-# ----------------------------------------------------------------------------
-MAX_API = "https://platform-api2.max.ru"
-TOKEN = os.getenv("MAX_BOT_TOKEN", "")
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://max.ru/channel_metrology_ru")
-CHANNEL_CHAT_ID = int(os.getenv("CHANNEL_CHAT_ID", "0") or 0)
-OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
-CLEANUP_MINUTES = float(os.getenv("CLEANUP_MINUTES", "15"))
-COUNTER_FILE = os.getenv("COUNTER_FILE", "counter.json")
-CHANNELS_FILE = os.getenv("CHANNELS_FILE", "channels.json")
-ARSHIN_DEBUG = os.getenv("ARSHIN_DEBUG", "0") == "1"
-ARSHIN_PROXY = os.getenv("ARSHIN_PROXY", "").strip()
-ARSHIN_TIMEOUT = float(os.getenv("ARSHIN_TIMEOUT", "60"))
-RESULTS_LIMIT = 5
-ARSHIN_BASE = "https://fgis.gost.ru/fundmetrology"
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("arshin-bot")
-
-if not TOKEN:
-    log.error("ОШИБКА: не задан MAX_BOT_TOKEN — ожидание...")
-    while not TOKEN:
-        time.sleep(30)
-        TOKEN = os.getenv("MAX_BOT_TOKEN", "")
-
-# ----------------------------------------------------------------------------
-# Клиент Bot API MAX
-# ----------------------------------------------------------------------------
-class MaxClient:
-    def __init__(self, token):
-        self.base = MAX_API
-        self.headers = {"Authorization": token}
-
-    async def _request(self, method, path, params=None, payload=None, tries=3, poll=False):
-        url = f"{self.base}{path}"
-        conn = aiohttp.TCPConnector(ssl=_INSECURE_SSL_CTX)
-        async with aiohttp.ClientSession(headers=self.headers, connector=conn) as session:
-            for attempt in range(tries):
-                try:
-                    to = aiohttp.ClientTimeout(total=35 if poll else 30)
-                    http = getattr(session, method.lower())
-                    async with http(url, params=params, json=payload if payload is not None else None,
-                                    timeout=to) as r:
-                        body = await r.text()
-                        if r.status == 401 and "verify.token" in body:
-                            log.error("[MAX] 401 verify.token: токен неверен")
-                            return None
-                        if r.status >= 500:
-                            await asyncio.sleep(1 + attempt)
-                            continue
-                        return json.loads(body) if body else {}
-                except asyncio.TimeoutError:
-                    if poll:
-                        return {}
-                    log.warning("[MAX] %s: тайм-аут (попытка %d)", path, attempt + 1)
-                    await asyncio.sleep(1 + attempt)
-                except (aiohttp.ClientError, json.JSONDecodeError) as e:
-                    log.warning("[MAX] запрос не удался (%s), попытка %d: %s: %s",
-                                path, attempt + 1, type(e).__name__, e)
-                    await asyncio.sleep(1 + attempt)
-        return None
-
-    async def get_updates(self, marker):
-        params = {"types": ("message_created,message_callback,bot_started,"
-                            "bot_added,bot_removed,dialog_cleared,dialog_removed"),
-                  "limit": 100, "timeout": 25}
-        if marker:
-            params["marker"] = marker
-        return await self._request("GET", "/updates", params, poll=True)
-
-    async def send(self, chat_id, text, keyboard=None, notify=True):
-        payload = {"text": text[:4000], "notify": notify}
-        if keyboard:
-            payload["attachments"] = [
-                {"type": "inline_keyboard", "payload": {"buttons": keyboard}}
-            ]
-        return await self._request("POST", "/messages", {"chat_id": chat_id}, payload)
-
-    async def edit_message(self, message_id, text, keyboard=None):
-        payload = {"text": text[:4000], "format": "markdown"}
-        if keyboard:
-            payload["attachments"] = [
-                {"type": "inline_keyboard", "payload": {"buttons": keyboard}}
-            ]
-        return await self._request("PUT", "/messages", {"message_id": message_id}, payload)
-
-    async def delete_message(self, message_id):
-        return await self._request("DELETE", "/messages", {"message_id": message_id})
-
-    async def get_pinned(self, chat_id):
-        return await self._request("GET", f"/chats/{chat_id}/pin")
-
-    async def pin_message(self, chat_id, message_id):
-        return await self._request("PUT", f"/chats/{chat_id}/pin", {"message_id": message_id})
-
-    async def answer(self, callback_id):
-        if not callback_id:
-            return None
-        return await self._request("POST", "/answers", {"callback_id": callback_id}, payload={})
-
-# ----------------------------------------------------------------------------
-# Диагностика сети при старте
-# ----------------------------------------------------------------------------
-async def run_probes():
-    ip, country, org = None, "?", "?"
+async def req(session, method, path, params=None, json_body=None, timeout_s=60):
+    url = api_url(path, **(params or {}))
+    kw = {}
+    if aiohttp is not None and hasattr(aiohttp, "ClientTimeout"):
+        kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
+    if json_body is not None:
+        kw["json"] = json_body
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-            async with s.get("https://ipinfo.io/json") as r:
-                d = await r.json()
-                ip = d.get("ip"); country = d.get("country", "?"); org = d.get("org", "?")
-    except Exception as e:
-        log.info("[PROBE] публичный IP узнать не удалось: %s: %s", type(e).__name__, e)
-    if ip:
-        log.info("[PROBE] публичный IP контейнера: %s (%s), хостер: %s", ip, country, org)
-    try:
-        loop = asyncio.get_event_loop()
-        t0 = time.monotonic()
-        infos = await loop.getaddrinfo("fgis.gost.ru", 443)
-        addr = infos[0][4][0] if infos else "?"
-        log.info("[PROBE] DNS ок за %.1f с: fgis.gost.ru -> %s", time.monotonic() - t0, addr)
-    except Exception as e:
-        log.error("[PROBE] DNS не разрешился: %s: %s", type(e).__name__, e)
-        return
-    try:
-        t0 = time.monotonic()
-        fut = loop.open_connection("fgis.gost.ru", 443)
-        reader, writer = await asyncio.wait_for(fut, timeout=10)
-        log.info("[PROBE] TCP 443 ок за %.1f с — соединение с АРШИН установлено",
-                 time.monotonic() - t0)
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
-    except Exception as e:
-        log.error("[PROBE] TCP-соединение не установлено — пакеты до сервера не доходят "
-                  "(файрвол/блокировка исходящих/сервер игнорирует IP контейнера): %s: %s",
-                  type(e).__name__, e)
-
-# ----------------------------------------------------------------------------
-# Счётчик обращений
-# ----------------------------------------------------------------------------
-class Counter:
-    def __init__(self, path):
-        self.path = path
-        self.value = 0
-        self._load()
-
-    def _load(self):
-        try:
-            if os.path.exists(self.path):
-                with open(self.path, "r", encoding="utf-8") as f:
-                    self.value = int(json.load(f).get("count", 0))
-                log.info("[COUNTER] загружен из файла: %d", self.value)
-        except Exception as e:
-            log.warning("[COUNTER] файл не прочитан: %s: %s", type(e).__name__, e)
-
-    def save(self):
-        try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump({"count": self.value}, f)
-        except Exception as e:
-            log.warning("[COUNTER] не удалось сохранить: %s: %s", type(e).__name__, e)
-
-    def increment(self):
-        self.value += 1
-        self.save()
-        return self.value
-
-    def set(self, n):
-        if n > self.value:
-            self.value = n
-            self.save()
-
-counter = Counter(COUNTER_FILE)
-
-# ----------------------------------------------------------------------------
-# Клиент ФГИС "АРШИН"
-# ----------------------------------------------------------------------------
-_last_call = [0.0]
-
-async def _arshin_attempt(session, url, params, ssl_arg, timeout_s):
-    async with session.get(url, params=params,
-                           timeout=aiohttp.ClientTimeout(total=timeout_s),
-                           ssl=ssl_arg) as r:
-        text = await r.text()
-        log.info("[ARSHIN] status=%s", r.status)
-        if ARSHIN_DEBUG:
-            log.info("[ARSHIN] BODY: %s", text[:2000])
-        if r.status != 200:
-            return {"error": f"HTTP {r.status}"}
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return {"error": "не-JSON ответ"}
-
-async def arshin_get(path, params):
-    now = time.monotonic()
-    wait = max(0.0, 0.6 - (now - _last_call[0]))
-    if wait:
-        await asyncio.sleep(wait)
-    _last_call[0] = time.monotonic()
-    url = f"{ARSHIN_BASE}{path}"
-    log.info("[ARSHIN] GET %s %s", path, params)
-    ssl_variants = [
-        ("SECLEVEL=1", _ctx_seclevel(1)),
-        ("SECLEVEL=0", _ctx_seclevel(0)),
-        ("без проверки", _INSECURE_SSL_CTX),
-    ]
-    conn = aiohttp.TCPConnector()
-    async with aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                     "Accept": "application/json"},
-            connector=conn,
-            proxy=(ARSHIN_PROXY or None)) as session:
-        for name, ctx in ssl_variants:
+        async with session.request(method, url, **kw) as resp:
+            txt = await resp.text()
             try:
-                return await _arshin_attempt(session, url, params, ctx, ARSHIN_TIMEOUT)
-            except asyncio.TimeoutError:
-                log.warning("[ARSHIN] попытка %s: тайм-аут %.0f с", name, ARSHIN_TIMEOUT)
-            except aiohttp.ClientError as e:
-                log.warning("[ARSHIN] попытка %s: %s: %s", name, type(e).__name__, e)
-        return {"error": "сервер не отвечает (сеть/TLS)"}
+                data = json.loads(txt) if txt else {}
+            except Exception:
+                data = txt
+            return resp.status, data
+    except Exception as e:
+        log.error(f"[NET] {method} {path} -> {type(e).__name__}: {e}")
+        return 0, {}
 
-def _items_of(resp):
-    if not isinstance(resp, dict):
-        return []
-    if resp.get("error"):
-        return []
-    r = resp.get("result")
-    if isinstance(r, dict):
-        items = r.get("items") or r.get("results") or []
-    else:
-        items = resp.get("items") or resp.get("results") or []
-    return items if isinstance(items, list) else []
 
-def _err_of(resp):
-    if isinstance(resp, dict):
-        return resp.get("error") or ""
-    return ""
-
-def type_variants(t):
-    t = (t or "").strip()
-    if not t:
-        return [""]
-    if " " in t or "-" in t:
-        return [t]
-    letters = re.sub(r"[^0-9A-Za-zА-Яа-яЁё]", "", t)
-    if letters and any(ch.isdigit() for ch in letters) and len(letters) > 1:
-        m = re.match(r"^([^0-9]+)([0-9].*)$", t)
-        if m:
-            return [m.group(1) + " " + m.group(2), m.group(1) + "-" + m.group(2), t]
-    return [t]
-
-def _norm_serial(v):
-    s = re.sub(r"[\s\u00a0]+", "", str(v or "")).upper()
-    if s.isdigit():
-        return str(int(s))
-    return s
-
-def _serial_match(a, b):
-    return _norm_serial(a) == _norm_serial(b) if a and b else False
-
-def _words_in(text, value):
-    """True, если каждое значимое слово значения встречается в тексте (регистр не важен)."""
-    t = str(text or "").lower()
-    words = [w for w in re.findall(r"[а-яёa-z0-9]{3,}", str(value or "").lower())]
-    if not words:
-        return True
-    return all(w in t for w in words)
-
-async def search_vri(data):
-    """Каскад поисков по реестру поверок. Возвращает (items, err, info)."""
-    last_err = ""
-    ser = data.get("зав№", "")
-    tvals = type_variants(data.get("тип", ""))
-    vstart, vend = data.get("_vstart", ""), data.get("_vend", "")
-    info = {"total": 0, "after_serial": None, "after_refine": None}
-
-    attempts = []
-    if ser or tvals or vstart:
-        for t in tvals:
-            p = {"rows": 20}
-            if ser:
-                p["mi_number"] = ser
-            if t:
-                p["mi_modification"] = t
-            if vstart:
-                p["verification_date_start"] = vstart
-                p["verification_date_end"] = vend
-            attempts.append(p)
-        if ser:
-            p = {"rows": 20, "mi_number": ser}
-            if vstart:
-                p["verification_date_start"] = vstart
-                p["verification_date_end"] = vend
-            attempts.append(p)
-            attempts.append({"rows": 20, "mi_number": ser})
-            attempts.append({"search": ser, "rows": 20})
-            if vstart:
-                attempts.append({"search": ser, "rows": 20, "year": vstart[:4]})
-
-    items = []
-    for p in attempts:
-        resp = await arshin_get("/eapi/vri", p)
-        items = _items_of(resp)
-        if items:
-            break
-        last_err = _err_of(resp)
-
-    if not items and not ser:
-        # страховка: полнотекстовый по типу/наименованию
-        for q in (data.get("тип"), data.get("наименование")):
-            if not q:
-                continue
-            resp = await arshin_get("/eapi/vri", {"search": q, "rows": 20})
-            items = _items_of(resp)
-            if items:
-                break
-            last_err = _err_of(resp)
-
-    if not items:
-        return [], last_err, info
-
-    info["total"] = _total_of(_items_of.__doc__ and None) or info.get("total", 0)
-    return items, last_err, info
-
-def _total_of(_):
-    return 0
-
-async def search_vri_full(data):
-    """Обёртка: возвращает (items, err, info) с точным фильтром по зав№ и локальным уточнением."""
-    items, err, info = await search_vri(data)
-    if not items:
-        return items, err, info
-    ser = data.get("зав№", "")
-    if ser:
-        strict = [it for it in items if _serial_match(it.get("mi_number"), ser)]
-        info["after_serial"] = len(strict)
-        items = strict
-        if not items:
-            return [], err, info
-    if items and (data.get("наименование") or data.get("поверитель")):
-        refined = [it for it in items
-                   if (not data.get("наименование") or _words_in(it.get("mit_title"), data["наименование"])
-                       or _words_in(it.get("mit_notation"), data["наименование"]))
-                   and (not data.get("поверитель") or _words_in(it.get("org_title"), data["поверитель"]))]
-        info["after_refine"] = len(refined)
-        if refined:
-            items = refined
-    if not info.get("total"):
-        info["total"] = info.get("after_refine") or info.get("after_serial") or len(items)
-    return items, err, info
-
-def _total_of(_):
-    return 0
-
-async def search_mit(data):
-    """Госреестр типов: полнотекстовый search по ключевым полям."""
-    last_err = ""
-    for key in ("госреестр", "тип", "наименование", "производитель"):
-        q = data.get(key)
-        if not q:
-            continue
-        resp = await arshin_get("/eapi/mit", {"search": q, "rows": 20})
-        items = _items_of(resp)
-        if items:
-            return items, ""
-        last_err = _err_of(resp)
-    return [], last_err
-
-def fmt_date(s):
+def extract_mid(resp):
+    """Достаёт mid из ответа API: терпит dict, str, вложенные варианты (баг 12.23)."""
     try:
-        return datetime.strptime(s[:10], "%Y-%m-%d").strftime("%d.%m.%Y")
+        r = resp if isinstance(resp, dict) else json.loads(resp)
     except Exception:
-        return s or "—"
-
-def sort_results(items, data):
-    def score(it):
-        blob = json.dumps(it, ensure_ascii=False).lower()
-        return sum(1 for v in data.values() if v and str(v).lower() in blob)
-    def dt(it):
-        for k in ("verification_date", "valid_date"):
-            if it.get(k):
-                return str(it[k])
         return ""
-    return sorted(items, key=lambda it: (-score(it), dt(it)), reverse=True)[:RESULTS_LIMIT]
+    if not isinstance(r, dict):
+        return ""
+    m = r.get("message")
+    if not isinstance(m, dict):
+        if isinstance(m, str):
+            try:
+                m = json.loads(m)
+            except Exception:
+                m = {}
+        if not isinstance(m, dict):
+            m = {}
+    if not m and r.get("mid"):
+        m = r
+    body = m.get("body") if isinstance(m.get("body"), dict) else {}
+    return str(body.get("mid") or m.get("mid") or "")
 
-def vri_card(it):
-    vri_id = it.get("vri_id") or it.get("id") or ""
-    num = it.get("result_docnum") or it.get("arshin_number") or ""
-    lines = [
-        "—" * 24,
-        f"Зав. №: {it.get('mi_number') or '—'}",
-        f"Тип: {it.get('mi_modification') or '—'}",
-        f"Наименование: {it.get('mi_title') or '—'}",
-        f"Поверитель: {it.get('org_title') or '—'}",
-        f"Дата поверки: {fmt_date(it.get('verification_date') or '')}",
-        f"Действительна до: {fmt_date(it.get('valid_date') or '')}",
-        f"№ госреестра: {it.get('mit_number') or it.get('reg_number') or '—'}",
-    ]
-    res = it.get("applicability")
-    if res is not None:
-        ok = res in (True, 1, "1", "true", "True", "Пригоден")
-        lines.append("Результат: пригоден" if ok else f"Результат: {res}")
-    if num:
-        lines.append(f"№ свидетельства: {num}")
-    if vri_id:
-        lines.append(f"[Запись о поверке]({ARSHIN_BASE}/cm/results/{vri_id})")
-    return "\n".join(lines)
 
-def mit_card(it):
-    reg = it.get("reg_number") or it.get("number") or ""
-    lines = [
-        "—" * 24,
-        f"№ госреестра: {reg or '—'}",
-        f"Тип: {it.get('mi_modification') or it.get('notation') or '—'}",
-        f"Наименование: {it.get('mi_title') or it.get('title') or '—'}",
-        f"Производитель: {it.get('manufacturer') or it.get('mi_manufacturer') or '—'}",
-    ]
-    return "\n".join(lines)
+def kbd(buttons_rows):
+    return [{"type": "inline_keyboard", "payload": {"buttons": buttons_rows}}]
 
-# ----------------------------------------------------------------------------
-# Парсер ввода
-# ----------------------------------------------------------------------------
-VRI_FIELDS = ["зав№", "тип", "наименование", "поверитель", "дата"]
-MIT_FIELDS = ["тип", "наименование", "производитель", "год выпуска", "госреестr"]
 
-FIELD_ALIASES = {
-    "зав": "зав№", "завн": "зав№", "заводской": "зав№", "заводскойномер": "зав№",
-    "тип": "тип", "типси": "тип",
-    "наименование": "наименование", "си": "наименование",
-    "поверитель": "поверитель", "орг": "поверитель",
-    "дата": "дата", "датаповерки": "дата",
-    "производитель": "производитель", "завод": "производитель",
-    "год": "год выпуска", "годвыпуска": "год выпуска",
-    "госреестр": "госреестр", "нгосреестра": "госреестр",
-    "регномер": "госреестр", "номер": "госреестр",
+def cb_btn(payload, text):
+    return {"type": "callback", "payload": payload, "text": text}
+
+
+def link_btn(url, text):
+    return {"type": "link", "url": url, "text": text}
+
+
+# ---------------------------------------------------------------- парсинг запроса
+
+MONTHS_ORDERED = [
+    ("январ", 1), ("феврал", 2), ("март", 3), ("апрел", 4), ("мае", 5),
+    ("мая", 5), ("ма ", 5), ("ма,", 5), ("июн", 6), ("июл", 7), ("август", 8),
+    ("сентябр", 9), ("октябр", 10), ("ноябр", 11), ("декабр", 12),
+]
+ORG_WORDS = {
+    "ооо", "оао", "зао", "пао", "ао", "фбу", "фгуп", "гуп", "фгбу", "фгбун",
+    "ип", "нпп", "цсм", "нии", "фнц", "фгу", "муп", "гбу", "центр",
+    "лаборатория", "метрологи", "метрология", "филиал", "институт",
 }
+LABEL_PATS = [
+    ("num",     r"зав(?:одской)?\s*№"),
+    ("type_",   r"(?:тип|модель)"),
+    ("name",    r"(?:наименование|название)"),
+    ("org",     r"(?:поверитель|производитель|изготовитель)"),
+    ("mit_num", r"(?:госреестр|реестр)"),
+    ("date",    r"дата"),
+]
 
-_MONTHS = {
-    "январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6,
-    "июл": 7, "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12,
-}
 
-def _clean_date_str(s):
-    s = (s or "").strip().lower().rstrip(".")
-    s = re.sub(r"\s*(?:г|год|года|году)\s*$", "", s).strip()
-    return s
-
-def parse_date_input(s):
-    """-> (человекочитаемо, дата_от ISO, дата_до ISO) или None."""
-    s0 = _clean_date_str(s)
-    if not s0:
-        return None
-    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
-        try:
-            d = datetime.strptime(s0, fmt)
-            iso = d.strftime("%Y-%m-%d")
-            return d.strftime("%d.%m.%Y"), iso, iso
-        except ValueError:
-            pass
-    m = re.fullmatch(r"(\d{1,2})\.(\d{4})", s0)
-    if m:
-        mo, y = int(m.group(1)), int(m.group(2))
-        if 1 <= mo <= 12:
-            start = datetime(y, mo, 1)
-            end = (datetime(y + (mo == 12), mo % 12 + 1, 1) - timedelta(days=1))
-            return f"{mo:02d}.{y}", start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
-    for stem, num in _MONTHS.items():
-        if s0.startswith(stem):
-            ym = re.search(r"(19|20)\d{2}", s0)
-            if ym:
-                y = int(ym.group())
-                start = datetime(y, num, 1)
-                end = (datetime(y + (num == 12), num % 12 + 1, 1) - timedelta(days=1))
-                return f"{num:02d}.{y}", start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
-    m = re.search(r"(19|20)\d{2}", s0)
-    if m:
-        y = int(m.group())
-        return f"{y} год (весь)", f"{y}-01-01", f"{y}-12-31"
-    return None
-
-def _is_year(s):
-    return bool(re.fullmatch(r"(19|20)\d{2}", _clean_date_str(s)))
-
-def _looks_like_regnum(s):
-    s = (s or "").strip()
-    if "-" in s:
-        return bool(re.fullmatch(r"\d{4,7}-\d{1,3}", s))
-    return bool(re.fullmatch(r"\d{5,7}", s))
-
-def _is_digits(v):
-    return bool(re.fullmatch(r"\d[\d\s\-]{1,15}", (v or "").strip()))
-
-_ORG_RE = re.compile(r"(фбу|фгбу|фгуп|ооо|оао|зао|пао|\bао\b|ниии|нии|гнц|\bцсм\b|"
-                     r"центр\s+стандартизации|метрологи|метролог)", re.IGNORECASE)
-
-def _is_org(v):
-    return bool(_ORG_RE.search(v or ""))
-
-def _is_notation(v):
-    """Похоже на обозначение типа: код, аббревиатура, цифры; НЕ обычное слово."""
-    v = (v or "").strip()
-    if not v or " " in v:
-        return False
-    letters = re.sub(r"[^0-9A-Za-zА-Яа-яЁё\-]", "", v)
-    if not letters:
-        return False
-    if any(ch.isdigit() for ch in letters):
+def is_org(t):
+    tl = (t or "").lower()
+    if "«" in t or '"' in t:
         return True
-    if letters.isupper() and len(letters) <= 12:
+    for w in re.findall(r"[a-zа-яё]+", tl):
+        if w in ORG_WORDS:
+            return True
+    return False
+
+
+def looks_type(t):
+    if not t:
+        return False
+    has_d = any(ch.isdigit() for ch in t)
+    has_l = any(ch.isalpha() for ch in t)
+    if has_d and has_l:
         return True
-    if not any(ch in "аеёиоуыэюяaeiouy" for ch in letters.lower()):
+    if t.isupper() and has_l and 2 <= len(t) <= 30:
         return True
     return False
 
-_CLASS_TO_FIELDS = {
-    "дата": ["дата"],
-    "год": ["год выпуска"],
-    "рег№": ["госреестр", "зав№"],
-    "цифры": ["зав№", "госреестр"],
-    "орг": ["поверитель", "производитель", "наименование"],
-    "нотация": ["тип", "производитель", "наименование", "зав№"],
-    "текст": ["наименование", "поверитель", "производитель", "тип"],
-}
 
-def _classify(val, is_mit):
-    d = parse_date_input(val)
-    if d:
-        if is_mit and _is_year(val):
-            return "год"
-        return "дата"
-    if _looks_like_regnum(val):
-        return "рег№"
-    if _is_org(val):
-        return "орг"
-    if _is_digits(val):
-        return "цифры"
-    if _is_notation(val):
-        return "нотация"
-    if is_mit and re.fullmatch(r"[А-ЯЁA-Z]{2,15}", (val or "").strip()):
-        return "орг"  # одиночное капс-слово: производитель (ЭЛЕМЕР, ОВЕН)
-    return "текст"
-
-def _best_field(val, fields, result, is_mit):
-    klass = _classify(val, is_mit)
-    for f in _CLASS_TO_FIELDS[klass]:
-        if f in fields and f not in result:
-            return f
-    for f in fields:
-        if f in ("дата", "год выпуска"):
-            continue
-        if f not in result:
-            return f
-    return None
-
-_PREFIX_RE = re.compile(
-    r"^(зав(?:одской)?\s*(?:номер|№?\.?|н)?|тип|наименование|си|поверитель|орг|"
-    r"производитель|дата(?:поверки)?|год(?:выпуска)?|госреестр|"
-    r"н(?:омер)?\s*госреестра|регномер|номер)\s*[№:.]?\s*", re.IGNORECASE)
-
-def _strip_prefix(val):
-    for _ in range(2):
-        m = _PREFIX_RE.match(val)
+def type_variants(t):
+    t = re.sub(r"\s+", " ", (t or "").strip())
+    if not t:
+        return []
+    out = [t]
+    if re.match(r"^[^\d]{2,8}[\-\s]?\d{1,4}$", t):
+        core = re.sub(r"[\-\s]+", "", t)
+        m = re.match(r"^([^\d]+)(\d.*)$", core)
         if m:
-            val = val[m.end():].strip()
-        else:
-            break
-    return val
-
-def parse_input(raw, fields):
-    raw = raw.strip().strip("·").strip()
-    result = {}
-    is_mit = "год выпуска" in fields
-    has_colon = any(":" in c for c in raw.split(","))
-    if has_colon:
-        for chunk in raw.split(","):
-            chunk = chunk.strip()
-            if not chunk:
-                continue
-            if ":" in chunk:
-                key, _, val = chunk.partition(":")
-                val = val.strip()
-                target = FIELD_ALIASES.get(_norm(key))
-                if target is None:
-                    for f in fields:
-                        if _norm(f) == _norm(key):
-                            target = f
-                            break
-                if target and val and val != "-":
-                    result[target] = val
-            else:
-                m = re.match(r"^([А-Яа-яёЁ]{2,15}(?:№|\.)?)\s+(.+)$", chunk)
-                if m:
-                    target = FIELD_ALIASES.get(_norm(m.group(1)))
-                    if target is None:
-                        for f in fields:
-                            if _norm(f) == _norm(m.group(1)):
-                                target = f
-                                break
-                    if target in fields and m.group(2).strip() not in ("", "-"):
-                        result[target] = m.group(2).strip()
-    else:
-        parts = [p.strip() for p in raw.split(",")]
-        for val in parts:
-            val = _strip_prefix(val)
-            if val not in ("", "-"):
-                target = _best_field(val, fields, result, is_mit)
-                if target:
-                    result[target] = val
-
-    # даты с любой точностью -> "дата" (или "год выпуска" в Госреестре)
-    if "дата" in fields:
-        for f, val in list(result.items()):
-            if val and f != "дата" and parse_date_input(val) and not _is_year(val):
-                if "дата" not in result:
-                    result["дата"] = val
-                del result[f]
-    if "год выпуска" in fields and not result.get("год выпуска"):
-        for f, val in list(result.items()):
-            if val and _is_year(val):
-                result["год выпуска"] = val
-                del result[f]
-                break
-    # полные даты, попавшие в поля без "дата" (Госреестр) — отбрасываем
-    for f, val in list(result.items()):
-        if val and f not in ("дата", "год выпуска") and parse_date_input(val) and not _is_year(val):
-            del result[f]
-    return result
-
-def _norm(s):
-    return (s or "").strip().lower().replace(".", "").replace("№", "").replace(" ", "")
-
-def normalize(data):
-    out = dict(data)
-    if out.get("зав№"):
-        out["зав№"] = re.sub(r"^\s*зав\.?\s*№?\s*", "", out["зав№"], flags=re.IGNORECASE).strip()
-    if out.get("дата"):
-        pd = parse_date_input(out["дата"])
-        if pd:
-            out["_vstart"], out["_vend"] = pd[1], pd[2]
-    if out.get("год выпуска"):
-        y = out["год выпуска"].strip()
-        if y.isdigit() and len(y) == 2:
-            out["год выпуска"] = ("20" if int(y) < 50 else "19") + y
+            ltr, dig = m.group(1), m.group(2)
+            for c in (ltr + " " + dig, ltr + dig, ltr + "-" + dig):
+                if c not in out:
+                    out.append(c)
     return out
 
-# ----------------------------------------------------------------------------
-# Состояния и интерфейс
-# ----------------------------------------------------------------------------
-MODE_NONE, MODE_INPUT = 0, 1
-user_state = {}
-own_msgs = {}          # chat_id -> [(ts, mid)] — свои сообщения (для автоочистки)
-channels_state = {}    # chat_id -> {"mid": ...} — формы в каналах
-bot_username = ""
 
-def is_owner(user_id):
-    return bool(OWNER_ID and user_id == OWNER_ID)
+def parse_date_token(tok):
+    t0 = (tok or "").strip().strip("«»\"'").lower()
+    m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", t0)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            date(y, mo, d)
+            return (f"{y:04d}-{mo:02d}-{d:02d}", f"{y:04d}-{mo:02d}-{d:02d}", t0)
+        except ValueError:
+            pass
+    m = re.fullmatch(r"(\d{1,2})\.(\d{4})", t0)
+    if m:
+        mo, y = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12:
+            last = 31 if mo in (1, 3, 5, 7, 8, 10, 12) else (30 if mo != 2 else 28)
+            return (f"{y:04d}-{mo:02d}-01", f"{y:04d}-{mo:02d}-{last:02d}", t0)
+    m = re.fullmatch(r"(\d{4})(?:\s*(?:г|г\.|год|года))?", t0)
+    if m:
+        y = int(m.group(1))
+        if 1900 <= y <= 2100:
+            return (f"{y}-01-01", f"{y}-12-31", f"{y} год (весь)")
+    for key, num in MONTHS_ORDERED:
+        if t0.startswith(key):
+            my = re.search(r"(\d{4})", t0)
+            if my:
+                y = int(my.group(1))
+                last = 31 if num in (1, 3, 5, 7, 8, 10, 12) else (30 if num != 2 else 28)
+                return (f"{y:04d}-{num:02d}-01", f"{y:04d}-{num:02d}-{last:02d}", t0)
+    return None
 
-FORM_HINT = ("введите известные данные СИ через запятую (минимум 2 поля), "
-             "неизвестные — пропустите запятой:\n{fields}\n\n"
-             "Подсказки:\n"
-             "• дату можно указать с точностью до года (2024), месяца (11.2024) "
-             "или дня (16.08.2024)\n"
-             "• регистр букв не важен, наименование и поверителя можно писать не полностью\n"
-             "• можно явно: тип: РМТ 79, поверитель: ФБУ ЦСМ Татарстан\n\n"
-             "Пример: {example}")
 
-def form_text(fields):
-    example = ("10313157, РМТ 79, 2024" if fields is VRI_FIELDS
-               else "77865-20, ЭЛЕМЕР, 2020")
-    return FORM_HINT.format(fields=", ".join(fields), example=example)
+def parse_query(text, mode):
+    """Разбирает свободный текст в поля. Метки «тип: …» уважаются всегда."""
+    f = {"num": "", "type_": "", "name": "", "org": "", "mit_num": "", "date": None}
+    labeled = set()
+    txt = text or ""
+    for key, pat in LABEL_PATS:
+        m = re.search(rf"(?:^|[,;\n])\s*(?:{pat})\s*[:=]\s*([^,;\n]+)", txt, re.I)
+        if m:
+            val = m.group(1).strip().strip("«»\"'")
+            if key == "date":
+                dr = parse_date_token(val)
+                if dr:
+                    f["date"] = dr
+                    labeled.add("date")
+            elif not f.get(key):
+                f[key] = val
+                labeled.add(key)
+            txt = txt.replace(m.group(0), " ")
+    for tok in re.split(r"[,;\n]+", txt):
+        tok = tok.strip().strip("«»\"'").strip()
+        if not tok:
+            continue
+        if "дата" in tok.lower():
+            tok2 = re.sub(r"^.*дата\s*[:\-]?\s*", "", tok, flags=re.I)
+            dr = parse_date_token(tok2)
+            if dr:
+                if not f["date"]:
+                    f["date"] = dr
+                continue
+        if tok.lower() in ("пусто", "-"):
+            continue
+        dr = parse_date_token(tok)
+        if dr:
+            if not f["date"]:
+                f["date"] = dr
+            continue
+        if is_org(tok):
+            if not f["org"]:
+                f["org"] = tok
+            continue
+        if mode == "mit" and tok.isupper() and tok.isalpha() and 2 <= len(tok) <= 20:
+            if not f["org"]:
+                f["org"] = tok
+            continue
+        if re.fullmatch(r"[0-9\-/]{1,25}", tok):
+            if not f["num"]:
+                f["num"] = tok
+            continue
+        if looks_type(tok):
+            if not f["type_"]:
+                f["type_"] = tok
+            continue
+        if not f["name"]:
+            f["name"] = tok
+    # умные поправки (только для неметок)
+    if f["type_"] and "type_" not in labeled and not looks_type(f["type_"]):
+        if not f["name"]:
+            f["name"], f["type_"] = f["type_"], ""
+    if f["name"] and "name" not in labeled and looks_type(f["name"]) and not f["type_"]:
+        f["type_"], f["name"] = f["name"], ""
+    if f["num"] and "num" not in labeled and not re.fullmatch(r"[0-9\-/]{1,25}", f["num"]):
+        v, f["num"] = f["num"], ""
+        if is_org(v) and not f["org"]:
+            f["org"] = v
+        elif looks_type(v) and not f["type_"]:
+            f["type_"] = v
+        elif not f["name"]:
+            f["name"] = v
+    if f["name"] and "name" not in labeled:
+        if is_org(f["name"]) and not f["org"]:
+            f["org"], f["name"] = f["name"], ""
+        elif re.fullmatch(r"[0-9\-/]{1,25}", f["name"]) and not f["num"]:
+            f["num"], f["name"] = f["name"], ""
+    if f["num"] and "num" not in labeled and "date" not in labeled and not f["date"]:
+        dr = parse_date_token(f["num"])
+        if dr:
+            f["date"], f["num"] = dr, ""
+    return f
 
-def welcome_text():
-    return ("🔬 Бот «Сведения о поверке СИ в АРШИН»\n"
-            "Проверка поверки средства измерений и поиск типа СИ в Госреестре.\n\n"
-            "Выберите направление поиска:")
 
-def start_form_text():
-    return (welcome_text() + "\n\n"
-            "Как пользоваться:\n"
-            "1. Нажмите нужную кнопку — бот откроется в личном диалоге\n"
-            "2. Введите известные данные через запятую (минимум 2 поля)\n"
-            "3. Получите результаты со ссылкой на запись в ФГИС «АРШИН»\n\n"
-            f"📊 Обращений к боту: {counter.value}")
+def recognized_line(f, mode):
+    parts = []
+    if f["num"]:
+        parts.append(("зав№: " if mode == "vri" else "№ Госреестра: ") + f["num"])
+    if f["type_"]:
+        parts.append("тип: " + f["type_"])
+    if f["name"]:
+        parts.append("наименование: " + f["name"])
+    if f["org"]:
+        parts.append(("поверитель: " if mode == "vri" else "производитель: ") + f["org"])
+    if f["date"]:
+        parts.append("дата: " + f["date"][2])
+    return "Распознано: " + ("; ".join(parts) if parts else "пусто") + \
+        "\nНажмите «✅ Найти» для запуска поиска."
 
-GATE_TEXT = ("Этот бот работает только через канал «Метрология.рф» 📖\n\n"
-             "Откройте канал и воспользуйтесь закреплённой стартовой формой: "
-             "«Проверить поверку» или «Госреестр СИ».\n\n" + CHANNEL_URL)
 
-CLEAN_REMINDER = ("🗑 Переписка очищена.\n"
-                  "Новый поиск — через закреплённую форму в канале.\n"
-                  "Чтобы убрать диалог из списка чатов полностью: откройте профиль бота "
-                  "→ «Удалить и остановить».")
+# ---------------------------------------------------------------- фильтры
+
+def word_match(hay, needle):
+    hay = (hay or "").lower()
+    words = [w for w in re.findall(r"[a-zа-яё0-9]+", needle.lower()) if len(w) >= 4]
+    return all(w in hay for w in words) if words else True
+
+
+def type_match(item, variants):
+    hay = " ".join(str(item.get(k, "") or "") for k in
+                   ("mit_notation", "mit_title", "mi_modification", "notation", "title", "modification")).lower()
+    flat = hay.replace(" ", "").replace("-", "")
+    for v in variants:
+        vv = v.lower().strip()
+        if vv in hay or vv.replace(" ", "").replace("-", "") in flat:
+            return True
+    return False
+
+
+def local_filter(items, f, mode):
+    kept = []
+    for it in items:
+        if f["num"] and mode == "vri":
+            if str(it.get("mi_number", "")).strip() != f["num"].strip():
+                continue
+        if f["num"] and mode == "mit":
+            if str(it.get("num", "")).strip() != f["num"].strip():
+                continue
+        if f["org"] and not word_match(it.get("org_title") or it.get("manufacturer") or "", f["org"]):
+            continue
+        if f["type_"] and not type_match(it, type_variants(f["type_"])):
+            continue
+        if f["name"] and not word_match(it.get("mit_title") or it.get("title") or "", f["name"]):
+            continue
+        kept.append(it)
+    return kept
+
+
+# ---------------------------------------------------------------- каскады запросов
+
+def base_params(f):
+    p = {}
+    if f["num"]:
+        p["mi_number"] = f["num"]
+    if f["mit_num"]:
+        p["mit_number"] = f["mit_num"]
+    if f["date"]:
+        p["verification_date_start"] = f["date"][0]
+        p["verification_date_end"] = f["date"][1]
+    return p
+
+
+def vri_cascade(f):
+    base = base_params(f)
+    sets = []
+    if f["type_"]:
+        for tv in type_variants(f["type_"]):
+            p = dict(base)
+            p["mit_notation"] = tv
+            sets.append(p)
+        sets.append(dict(base))
+    if base:
+        sets.append(dict(base))
+    if not sets:
+        sets.append({"rows": PAGE_ROWS})
+    out, seen = [], set()
+    for p in sets:
+        p["rows"] = PAGE_ROWS
+        key = json.dumps(p, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def mit_cascade(f):
+    sets = []
+    if f["type_"]:
+        for tv in type_variants(f["type_"]):
+            p = {"rows": PAGE_ROWS, "notation": tv}
+            if f["name"]:
+                p["title"] = f["name"]
+            sets.append(p)
+    if f["name"]:
+        sets.append({"rows": PAGE_ROWS, "title": f["name"]})
+    if f["mit_num"]:
+        sets.append({"rows": PAGE_ROWS, "num": f["mit_num"]})
+    if f["num"]:
+        sets.append({"rows": PAGE_ROWS, "num": f["num"]})
+    if f["name"] and f["type_"]:
+        tvs = type_variants(f["type_"])
+        if tvs:
+            sets.append({"rows": PAGE_ROWS, "title": f["name"], "notation": tvs[0]})
+    out, seen = [], set()
+    for p in sets:
+        key = json.dumps(p, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    if not out:
+        out = [{"rows": PAGE_ROWS}]
+    return out
+
+
+# ---------------------------------------------------------------- форматирование
+
+def fmt_vri_card(i):
+    valid = i.get("applicability")
+    lines = [
+        f"• 🔬 Тип: {i.get('mit_notation') or '—'} ({i.get('mit_number') or '—'})",
+        f"  📄 {i.get('mit_title') or '—'}",
+        f"  🏭 Зав. № {i.get('mi_number') or '—'} | модиф.: {i.get('mi_modification') or '—'}",
+        f"  🏢 Поверитель: {i.get('org_title') or '—'}",
+        f"  📅 Поверка: {i.get('verification_date') or '—'}"
+        + (f" → действителен до {i.get('valid_date')}" if i.get("valid_date") else ""),
+        "  ✅ Действительна" if valid else "  ⚠️ Недействительна",
+    ]
+    vid = i.get("vri_id")
+    if vid:
+        lines.append(f"  🔗 [Запись о поверке]({FGIS}/cm/results/{vid})")
+    return "\n".join(lines)
+
+
+def fmt_mit_card(i):
+    lines = [
+        f"• 📦 № Госреестра: {i.get('num') or '—'} (статус: {i.get('status') or '—'})",
+        f"  📄 {i.get('title') or '—'}",
+        f"  🏷 Обозначение: {i.get('notation') or '—'}",
+        f"  🏭 Производитель: {i.get('manufacturer') or i.get('org_title') or '—'}",
+    ]
+    if i.get("modification"):
+        lines.append(f"  🧩 Модификации: {i['modification'][:200]}")
+    return "\n".join(lines)
+
+
+def build_results_text(raw_count, kept, hidden_word, mode):
+    head = []
+    if raw_count > RESULTS_LIMIT:
+        head.append(f"🔎 Найдено записей: {raw_count}. Выданы первые {RESULTS_LIMIT} — стоит уточнить "
+                    f"дополнительные данные (тип, дату, поверителя), чтобы сузить поиск.")
+    elif raw_count > 0:
+        head.append(f"🔎 Найдено записей: {raw_count}.")
+    if raw_count > 0 and kept:
+        head.append(f"После уточнения по вашим данным: {len(kept)}.")
+    if raw_count > 0 and not kept:
+        head.append(f"Найдено записей: {raw_count}, но после уточнения по вашим данным "
+                    f"совпадений — 0. Проверьте написание и уточните данные.")
+    if hidden_word:
+        head.append(hidden_word)
+    return "\n\n".join(head) if head else "Ничего не найдено."
+
+
+# ---------------------------------------------------------------- счётчик
+
+def load_counter():
+    try:
+        with open(COUNTER_FILE, "r", encoding="utf-8") as fh:
+            return int(json.load(fh).get("count", 0))
+    except Exception:
+        return None
+
+
+def save_counter():
+    try:
+        with open(COUNTER_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"count": counter["count"]}, fh)
+    except Exception as e:
+        log.error(f"[COUNTER] не сохранил: {e}")
+
+
+def channel_form_text():
+    return ("🔬 Бот «Сведения о поверке СИ в АРШИН»\n\n"
+            "Проверка поверки средства измерений и поиск типа СИ в Госреестре.\n"
+            "Нажмите кнопку — бот откроет личный чат с формой поиска.\n\n"
+            f"📊 Обращений к боту: {counter['count']}")
+
 
 def channel_kbd():
-    base = f"https://max.ru/{bot_username}" if bot_username else CHANNEL_URL
-    return [[
-        {"type": "link", "text": "🔍 Проверить поверку",
-         "url": base + ("?start=vri" if bot_username else "")},
-        {"type": "link", "text": "📖 Госреестр СИ",
-         "url": base + ("?start=mit" if bot_username else "")},
-    ]]
+    return kbd([[
+        link_btn(f"https://max.ru/{BOT_USERNAME}?start=vri", "Проверить поверку"),
+        link_btn(f"https://max.ru/{BOT_USERNAME}?start=mit", "Госреестр СИ"),
+    ]])
 
-def menu_kbd():
-    return [[
-        {"type": "callback", "text": "Сведения о поверке СИ", "payload": "menu:vri"},
-        {"type": "callback", "text": "Госреестр СИ", "payload": "menu:mit"},
-    ]]
 
-def result_kbd(kind):
-    return [[
-        {"type": "callback", "text": "Заполнить форму заново", "payload": "menu:" + kind},
-        {"type": "callback", "text": "🗑 Очистить переписку", "payload": "clean"},
-    ]]
+# ---------------------------------------------------------------- тексты
 
-def extract_mid(resp):
-     """Достаёт mid из ответа API: терпит и dict, и str, и вложенные варианты."""
-    if resp is None:
-        return ""
-    if isinstance(resp, str):
-        try:
-            resp = json.loads(resp)
-        except Exception:
-            return ""
-    if not isinstance(resp, dict):
-        return ""
-    m = resp.get("message") or resp
-    if isinstance(m, str):
-        try:
-            m = json.loads(m)
-        except Exception:
-            m = {}
-    if not isinstance(m, dict):
-        return ""
-    body = m.get("body")
-    if isinstance(body, dict):
-        mid = body.get("mid") or m.get("mid") or ""
-    else:
-        mid = m.get("mid") or ""
-    return str(mid or "")
+MENU_TEXT = ("🔬 Бот «Сведения о поверке СИ в АРШИН»\n"
+             "Проверка поверки средства измерений и поиск типа СИ в Госреестре.\n\n"
+             "Выберите направление поиска:")
 
-async def send_tracked(client, chat_id, text, keyboard=None):
-    resp = await client.send(chat_id, text, keyboard)
-    mid = extract_mid(resp)
-    if mid:
-        own_msgs.setdefault(chat_id, []).append((time.monotonic(), mid))
-    return resp
+MENU_KBD = kbd([[
+    cb_btn("menu:vri", "Сведения о поверке СИ"),
+    cb_btn("menu:mit", "Госреестр СИ"),
+]])
 
-def form_kbd(kind, ready):
-    label = "✅ Найти" if ready else "Найти (заполните минимум 2 поля)"
-    return [[
-        {"type": "callback", "text": label, "payload": "find:" + kind},
-        {"type": "link", "text": "Назад", "url": CHANNEL_URL},
-    ]]
+FORM_VRI = ("🔬 Поиск сведений о поверке\n\n"
+            "Введите через запятую всё, что известно:\n"
+            "• зав. № — номер прибора (12222)\n"
+            "• тип или обозначение — например РМТ 79\n"
+            "• наименование — например манометр\n"
+            "• дата поверки — 2025, 11.2024, ноябрь 2025 или 25.03.2025\n"
+            "• поверитель — можно частично: цсм Татарстан\n\n"
+            "Метка необязательна, регистр не важен.\n"
+            "Пример: 12222, манометр, 2025, цсм Татарстан")
 
-async def show_menu(client, chat_id):
-    await send_tracked(client, chat_id, welcome_text(), menu_kbd())
+FORM_MIT = ("📦 Поиск в Госреестре СИ\n\n"
+            "Введите через запятую всё, что известно:\n"
+            "• номер Госреестра — например 77865-20\n"
+            "• тип или обозначение — например ЭЛЕМЕР\n"
+            "• наименование — например манометр\n\n"
+            "Метка необязательна, регистр не важен.\n"
+            "Пример: 77865-20 или манометр, 2024")
 
-async def show_form(client, chat_id, kind):
-    fields = VRI_FIELDS if kind == "vri" else MIT_FIELDS
-    st = user_state.get(chat_id) or {}
-    st.update(mode=MODE_INPUT, kind=kind, fields=fields, data={})
-    user_state[chat_id] = st
-    msg = await send_tracked(client, chat_id, form_text(fields), form_kbd(kind, False))
-    st["form_msg_id"] = extract_mid(msg)
-    return st
+GATE_TEXT = ("👋 Этот бот работает через канал.\n\n"
+             "Откройте закреплённую форму в канале «Метрология.рф» и нажмите нужную кнопку — "
+             "бот откроет личный чат с формой поиска.\n\n"
+             "Если форма не закреплена — сообщите владельцу канала.")
 
-async def handle_text(client, chat_id, text, sender_id):
-    if OWNER_ID and not is_owner(sender_id):
-        await send_tracked(client, chat_id, GATE_TEXT)
-        return
-    if text.strip() == "/start":
-        await show_menu(client, chat_id)
-        return
-    st = user_state.get(chat_id)
-    if st and st.get("mode") == MODE_INPUT:
-        data = parse_input(text, st["fields"])
-        filled = sum(1 for v in data.values() if v)
-        if filled < 2:
-            await send_tracked(client, chat_id,
-                               f"Заполнено полей: {filled}, нужно минимум 2.\n" + form_text(st["fields"]),
-                               form_kbd(st["kind"], False))
-            return
-        st["data"] = data
-        summary = "; ".join(f"{k}: {v}" for k, v in data.items())
-        await send_tracked(client, chat_id,
-                           f"Распознано: {summary}\nНажмите «✅ Найти» для запуска поиска.",
-                           form_kbd(st["kind"], True))
-        return
-    await show_menu(client, chat_id)
+CLEAR_MEMO = ("🧹 Переписка очищена.\n\n"
+              "Новый поиск — снова через закреплённую форму в канале.\n"
+              "Чтобы убрать пустой диалог целиком: профиль бота → «Удалить и остановить».")
 
-def result_text(items, kind, info):
-    total = info.get("total") or len(items)
-    header = ""
-    if total > RESULTS_LIMIT:
-        header = (f"Найдено записей: {total}. Выданы первые {len(items)} — "
-                  f"стоит уточнить дополнительные данные (тип, дату, поверителя), "
-                  f"чтобы сузить поиск.\n\n")
-    elif info.get("after_refine") is not None and info["after_refine"] < info.get("after_serial") or 0:
-        header = (f"После уточнения по вашим данным совпадений: {len(items)}\n\n")
-    cards = [vri_card(it) if kind == "vri" else mit_card(it) for it in items]
-    return header + "Результаты поиска (ФГИС «АРШИН»):\n" + "\n".join(cards)
+CLEAN_KBD = kbd([[cb_btn("clear:dialog", "🗑 Очистить переписку")]])
 
-async def handle_callback(client, chat_id, payload, sender_id):
-    if payload.startswith("menu:"):
-        await show_form(client, chat_id, payload.split(":", 1)[1])
-        return
-    if payload == "clean":
-        user_state.pop(chat_id, None)
-        for ts, mid in own_msgs.pop(chat_id, []):
-            await client.delete_message(mid)
-            await asyncio.sleep(0.6)
-        await send_tracked(client, chat_id, CLEAN_REMINDER)
-        return
-    if payload.startswith("find:"):
-        st = user_state.get(chat_id)
-        kind = payload.split(":", 1)[1]
-        if not st or not st.get("data") or st.get("kind") != kind:
-            if OWNER_ID and not is_owner(sender_id):
-                await send_tracked(client, chat_id, GATE_TEXT)
-            else:
-                await show_form(client, chat_id, kind)
-            return
-        data = normalize(st["data"])
-        await send_tracked(client, chat_id, "Ищу в ФГИС «АРШИН»…")
-        if kind == "vri":
-            items, err, info = await search_vri_full(data)
+
+def back_kbd():
+    return kbd([[cb_btn("clear:dialog", "🗑 Очистить переписку"), link_btn(CHANNEL_LINK, "Назад")]])
+
+
+# ---------------------------------------------------------------- бизнес-логика
+
+async def run_search(session, chat_id, st, fields, mode):
+    counter["count"] += 1
+    save_counter()
+    path = "/eapi/vri" if mode == "vri" else "/eapi/mit"
+    casc = vri_cascade(fields) if mode == "vri" else mit_cascade(fields)
+    raw_count, items, used = 0, [], 0
+    for p in casc:
+        log.info(f"[ARSHIN] GET {path} {log_json(p)}")
+        status, data = await req(session, "GET", path, params=p)
+        log.info(f"[ARSHIN] status={status}")
+        if status == 200:
+            log.info(f"[ARSHIN] BODY: {log_json(data, 1500)}")
+            r = data.get("result") or {}
+            raw_count = int(r.get("count") or 0)
+            items = r.get("items") or []
+            used = 1
+            if raw_count > 0:
+                break
         else:
-            items, err = await search_mit(data)
-            info = {"total": len(items)}
-        counter.increment()
-        asyncio.create_task(update_channel_counter(client))
-        if not items:
-            msg = "Ничего не нашлось, уточните пожалуйста данные"
-            if kind == "vri" and info.get("after_serial") == 0:
-                msg = (f"Записи с точным заводским номером {data.get('зав№', '')} не найдены "
-                       f"(сервер вернул {info.get('total', 0)} совпадений по остальным полям — скрыты)")
-            if err:
-                msg += f"\nПричина: {err}"
-            await send_tracked(client, chat_id, msg, result_kbd(kind))
-            return
-        await send_tracked(client, chat_id, result_text(sort_results(items, data), kind, info),
-                           result_kbd(kind))
+            log.error(f"[ARSHIN] запрос не удался: status={status} params={log_json(p)}")
+    if not used:
+        await send_tracked(session, chat_id, st,
+                           "⚠️ Сервис ФГИС «АРШИН» не ответил. Попробуйте позже.", CLEAN_KBD)
+        await update_channel_form(session)
+        return
+    kept = local_filter(items, fields, mode)
+    hidden = ""
+    if raw_count > len(items):
+        hidden = f"(показана первая страница из {raw_count})"
+    text = build_results_text(raw_count, kept, hidden, mode)
+    cards = [fmt_vri_card(i) for i in kept[:RESULTS_LIMIT]] if mode == "vri" \
+        else [fmt_mit_card(i) for i in kept[:RESULTS_LIMIT]]
+    if cards:
+        text += "\n\n" + "\n\n".join(cards)
+    await send_tracked(session, chat_id, st, text, CLEAN_KBD)
+    await update_channel_form(session)
 
-# ----------------------------------------------------------------------------
-# Каналы: публикация и закрепление стартовой формы
-# ----------------------------------------------------------------------------
-def save_channels():
+
+async def update_channel_form(session):
+    """Обновляет закреплённую форму канала (счётчик обращений)."""
+    cid, mid = channel.get("chat_id"), channel.get("form_mid")
+    if not cid or not mid:
+        return
     try:
-        with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
-            json.dump({str(k): v for k, v in channels_state.items()}, f)
+        status, data = await req(session, "PUT", "/messages",
+                                 params={"chat_id": cid, "message_id": mid},
+                                 json_body={"text": channel_form_text(), "attachments": channel_kbd()})
+        if status == 200:
+            log.info(f"[CHANNEL] форма обновлена: счётчик {counter['count']}")
+        else:
+            log.error(f"[CHANNEL] редактирование формы не прошло: status={status} "
+                      f"(нужно право «Редактировать сообщения»)")
     except Exception as e:
-        log.warning("[CHANNEL] не удалось сохранить: %s: %s", type(e).__name__, e)
+        log.error(f"[CHANNEL] ошибка обновления формы: {e}")
 
-def load_channels():
+
+async def publish_channel_form(session, chat_id):
+    log.info(f"[CHANNEL] публикация формы в канал: chat_id={chat_id}")
+    status, data = await req(session, "POST", "/messages",
+                             params={"chat_id": chat_id},
+                             json_body={"text": channel_form_text(), "attachments": channel_kbd()})
+    mid = extract_mid(data)
+    if not mid:
+        log.error(f"[CHANNEL] публикация не удалась: status={status} resp={log_json(data, 600)}")
+        return
+    channel["chat_id"], channel["form_mid"] = chat_id, mid
+    save_channel()
+    log.info(f"[CHANNEL] форма опубликована: mid={mid}, счётчик {counter['count']}")
+    status, data = await req(session, "PUT", f"/chats/{chat_id}/pin", params={"message_id": mid})
+    log.info(f"[CHANNEL] закрепление: status={status}"
+             + ("" if status == 200 else " — закрепите пост вручную (удержание → Закрепить)"))
+
+
+def save_channel():
     try:
-        if os.path.exists(CHANNELS_FILE):
-            with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-                return {int(k): v for k, v in json.load(f).items()}
+        with open(CHANNEL_FILE, "w", encoding="utf-8") as fh:
+            json.dump(channel, fh)
+    except Exception as e:
+        log.error(f"[CHANNEL] не сохранил состояние: {e}")
+
+
+def load_channel():
+    try:
+        with open(CHANNEL_FILE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+            channel["chat_id"], channel["form_mid"] = d.get("chat_id"), d.get("form_mid")
     except Exception:
         pass
-    return {}
 
-async def publish_channel_form(client, chat_id):
-    resp = await send_tracked(client, chat_id, start_form_text(), channel_kbd())
-    mid = extract_mid(resp)
-    if not mid:
-        log.warning("[CHANNEL] не удалось опубликовать форму: chat_id=%s", chat_id)
+
+async def restore_counter_from_channel(session):
+    if counter.get("count") is not None:
         return
-    channels_state[chat_id] = {"mid": mid}
-    save_channels()
-    pin = await client.pin_message(chat_id, mid)
-    ok = isinstance(pin, dict) and pin.get("success", True)
-    if ok:
-        log.info("[CHANNEL] форма опубликована и закреплена: chat_id=%s (запомните ID)", chat_id)
-    else:
-        log.warning("[CHANNEL] закрепление не удалось (нужно право «Закреплять сообщения»): %s — "
-                    "закрепите пост вручную, удержанием", pin)
-
-async def update_channel_counter(client):
-    if not counter.value:
+    cid = CHANNEL_ENV or (channel.get("chat_id") and str(channel.get("chat_id")))
+    if not cid:
         return
-    for chat_id, info in list(channels_state.items()):
-        mid = info.get("mid")
-        if not mid:
-            continue
-        resp = await client.edit_message(mid, start_form_text())
-        if isinstance(resp, dict) and resp.get("success") is False:
-            log.warning("[CHANNEL] счётчик не обновлён (нужно право «Редактировать сообщения»): %s",
-                        resp.get("message"))
-            return
+    try:
+        status, data = await req(session, "GET", f"/chats/{cid}/messages", params={"count": 30})
+        for m in (data.get("messages") or []):
+            body = m.get("body") if isinstance(m.get("body"), dict) else {}
+            t = body.get("text") or ""
+            mm = re.search(r"Обращений к боту:\s*(\d+)", t)
+            if mm:
+                counter["count"] = int(mm.group(1))
+                log.info(f"[COUNTER] восстановлен из канала: {counter['count']}")
+                save_counter()
+                return
+    except Exception as e:
+        log.error(f"[COUNTER] не смог восстановить из канала: {e}")
 
-async def restore_channel_state(client):
-    global channels_state
-    channels_state = load_channels()
-    ids = [CHANNEL_CHAT_ID] if CHANNEL_CHAT_ID else []
-    ids += [c for c in channels_state if c not in ids]
-    for cid in ids:
-        pin = await client.get_pinned(cid)
-        msg = (pin or {}).get("message") or {}
-        body = msg.get("body") or {}
-        text = body.get("text") or ""
-        mid = body.get("mid") or msg.get("mid")
+
+# ---------------------------------------------------------------- события MAX
+
+def new_state():
+    return {"mode": "", "fields": None, "form_mid": "", "mids": [], "last": time.time(),
+            "entered": OWNER_ID != 0}
+
+
+def is_owner(user_id):
+    return bool(OWNER_ID) and int(user_id or 0) == OWNER_ID
+
+
+async def on_message(session, msg):
+    if not isinstance(msg, dict):
+        return
+    sender = msg.get("sender") or {}
+    if sender.get("is_bot"):
+        return
+    rec = msg.get("recipient") or {}
+    chat_id = rec.get("chat_id")
+    body = msg.get("body") or {}
+    text = (body.get("text") or "").strip()
+    user_id = sender.get("user_id")
+    if not chat_id or not text:
+        return
+    log.info(f"[MAX] сообщение: chat_id={chat_id} user={user_id} text={text[:200]}")
+    st = states.setdefault(chat_id, new_state())
+    st["last"] = time.time()
+    if rec.get("chat_type") != "dialog":
+        return  # сообщения в канале/группе бот не комментирует
+    owner = is_owner(user_id)
+    if not owner and not st.get("entered"):
+        await send_tracked(session, chat_id, st, GATE_TEXT, kbd([[link_btn(CHANNEL_LINK, "Открыть канал")]]))
+        return
+    if text in ("/start", "начать", "старт"):
+        st["mode"] = ""
+        await send_tracked(session, chat_id, st, MENU_TEXT, MENU_KBD)
+        return
+    if text in ("/clear", "очистить"):
+        await clear_dialog(session, chat_id, st)
+        return
+    if st.get("mode") in ("vri", "mit"):
+        fields = parse_query(text, st["mode"])
+        st["fields"] = fields
+        mid = extract_mid(await send_raw(session, chat_id, recognized_line(fields, st["mode"]),
+                                         kbd([[cb_btn(f"find:{st['mode']}", "✅ Найти"),
+                                               link_btn(CHANNEL_LINK, "Назад")]])))
         if mid:
-            channels_state[cid] = {"mid": mid}
-        m = re.search(r"Обращений[^0-9]*(\d+)", text)
-        if m:
-            counter.set(int(m.group(1)))
-            log.info("[COUNTER] восстановлен из закреплённой формы: %d", counter.value)
+            st["mids"].append(mid)
+            pending[mid] = {"chat_id": chat_id, "fields": fields, "mode": st["mode"]}
+        return
+    if owner:
+        await send_tracked(session, chat_id, st, MENU_TEXT, MENU_KBD)
 
-# ----------------------------------------------------------------------------
-# Автоочистка диалогов
-# ----------------------------------------------------------------------------
-async def cleanup_loop(client):
+
+async def on_callback(session, cb):
+    if not isinstance(cb, dict):
+        return
+    payload = cb.get("payload") or ""
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("recipient") or {}).get("chat_id")
+    log.info(f"[MAX] нажата кнопка: payload='{payload}' chat_id={chat_id}")
+    if chat_id:
+        await answer_callback(session, cb.get("callback_id", ""), "")
+    if not chat_id:
+        return
+    st = states.setdefault(chat_id, new_state())
+    st["last"] = time.time()
+    if payload.startswith("menu:"):
+        st["mode"] = payload[5:]
+        await send_tracked(session, chat_id, st, FORM_VRI if st["mode"] == "vri" else FORM_MIT)
+    elif payload.startswith("find:"):
+        tail = payload[5:]
+        p = pending.pop(tail, None)
+        if p is None and tail in ("vri", "mit") and st.get("fields"):
+            p = {"chat_id": chat_id, "fields": st["fields"], "mode": tail}
+        if not p:
+            await send_tracked(session, chat_id, st,
+                               "Форма поиска не найдена — заполните данные заново.", CLEAN_KBD)
+            return
+        busy = await send_tracked(session, chat_id, st, "🔎 Ищу в ФГИС «АРШИН»…")
+        await run_search(session, chat_id, st, p["fields"], p["mode"])
+        for bm in busy:
+            await delete_message(session, chat_id, bm)
+            if bm in st["mids"]:
+                st["mids"].remove(bm)
+    elif payload.startswith("clear:"):
+        await clear_dialog(session, chat_id, st)
+
+
+async def on_bot_started(session, u):
+    payload = u.get("payload") or ""
+    if isinstance(payload, dict):
+        payload = payload.get("payload") or ""
+    chat_id = u.get("chat_id")
+    user_id = (u.get("user") or {}).get("user_id")
+    log.info(f"[MAX] bot_started: chat_id={chat_id} user={user_id} payload={payload!r}")
+    if not chat_id:
+        return
+    st = states.setdefault(chat_id, new_state())
+    st["last"] = time.time()
+    if payload in ("vri", "mit") or is_owner(user_id):
+        st["entered"] = True
+        if payload in ("vri", "mit"):
+            st["mode"] = payload
+            await send_tracked(session, chat_id, st, FORM_VRI if payload == "vri" else FORM_MIT)
+        else:
+            await send_tracked(session, chat_id, st, MENU_TEXT, MENU_KBD)
+    else:
+        await send_tracked(session, chat_id, st, GATE_TEXT, kbd([[link_btn(CHANNEL_LINK, "Открыть канал")]]))
+
+
+async def clear_dialog(session, chat_id, st):
+    for mid in list(st.get("mids") or []):
+        await delete_message(session, chat_id, mid)
+        await asyncio.sleep(0.6)
+    st["mids"], st["fields"], st["mode"] = [], None, ""
+    memo = await send_raw(session, chat_id, CLEAR_MEMO)
+    st["mids"].append(extract_mid(memo))
+    log.info(f"[MAX] переписка в chat_id={chat_id} очищена")
+
+
+async def cleanup_loop(session):
     while True:
         try:
-            await asyncio.sleep(60)
-            now = time.monotonic()
-            for chat_id, msgs in list(own_msgs.items()):
-                keep = []
-                for ts, mid in msgs:
-                    if now - ts >= CLEANUP_MINUTES * 60:
-                        await client.delete_message(mid)
+            await asyncio.sleep(30)
+            now = time.time()
+            for cid, st in list(states.items()):
+                if st.get("mids") and now - st.get("last", 0) > CLEANUP_MIN * 60:
+                    n = len(st["mids"])
+                    for mid in list(st["mids"]):
+                        await delete_message(session, cid, mid)
                         await asyncio.sleep(0.6)
-                        log.info("[CLEAN] удалено своё сообщение: chat_id=%s mid=%s", chat_id, mid)
-                    else:
-                        keep.append((ts, mid))
-                own_msgs[chat_id] = keep
-        except Exception:
-            log.exception("[CLEAN] ошибка цикла очистки")
-
-# ----------------------------------------------------------------------------
-# Главный цикл
-# ----------------------------------------------------------------------------
-async def main():
-    global bot_username
-    client = MaxClient(TOKEN)
-    me = None
-    while not isinstance(me, dict):
-        me = await client._request("GET", "/me")
-        if not isinstance(me, dict):
-            log.warning("/me не отвечает — повтор через 15 с")
-            await asyncio.sleep(15)
-    bot_username = me.get("username", "")
-    log.info("Бот: %s (@%s)", me.get("name", ""), me.get("username", ""))
-    log.info("Бот запущен, жду обновления...")
-
-    asyncio.create_task(run_probes())
-    asyncio.create_task(cleanup_loop(client))
-    await restore_channel_state(client)
-    if not channels_state:
-        log.info("[CHANNEL] форм нет. Добавьте бота администратором в канал — "
-                 "форма опубликуется и закрепится автоматически (или задайте CHANNEL_CHAT_ID)")
-
-    marker = None
-    last_beat = time.monotonic()
-    while True:
-        try:
-            updates = await client.get_updates(marker)
+                    st["mids"] = []
+                    log.info(f"[CLEANUP] chat_id={cid}: удалено сообщений бота: {n}")
         except Exception as e:
-            log.warning("[MAX] цикл опроса: %s: %s", type(e).__name__, e)
-            await asyncio.sleep(3)
-            continue
-        if not updates:
-            if time.monotonic() - last_beat > 300:
-                log.info("[MAX] опрос жив: обновлений нет (heartbeat)")
-                last_beat = time.monotonic()
-            await asyncio.sleep(1)
-            continue
-        marker = updates.get("marker", marker)
-        events = updates.get("updates", [])
-        log.info("[MAX] получено обновлений: %d", len(events))
-        for ev in events:
-            typ = ev.get("update_type")
-            log.info("[MAX] событие: %s", json.dumps(ev, ensure_ascii=False)[:1200])
-            try:
-                if typ == "message_created":
-                    msg = ev.get("message") or {}
-                    chat_id = ((msg.get("recipient") or {}).get("chat_id")
-                               or (msg.get("sender") or {}).get("user_id"))
-                    text = (msg.get("body") or {}).get("text", "")
-                    sender_id = (msg.get("sender") or {}).get("user_id")
-                    if chat_id is not None and text:
-                        await handle_text(client, chat_id, text, sender_id)
-                elif typ == "message_callback":
-                    cb = ev.get("callback") or {}
-                    msg = ev.get("message") or {}
-                    payload = cb.get("payload", "")
-                    chat_id = ((msg.get("recipient") or {}).get("chat_id")
-                               or (((cb.get("message") or {}).get("recipient") or {}).get("chat_id"))
-                               or (cb.get("user") or {}).get("user_id"))
-                    sender_id = (cb.get("user") or {}).get("user_id")
-                    log.info("[MAX] нажата кнопка: callback_id=%s payload=%r chat_id=%s",
-                             cb.get("callback_id"), payload, chat_id)
-                    if chat_id is None:
-                        continue
-                    try:
-                        await client.answer(cb.get("callback_id", ""))
-                    except Exception:
-                        pass
-                    await handle_callback(client, chat_id, payload, sender_id)
-                elif typ == "bot_started":
-                    chat_id = ev.get("chat_id") or (ev.get("chat") or {}).get("chat_id") \
-                              or (ev.get("user") or {}).get("user_id")
-                    user_id = ev.get("user_id") or (ev.get("user") or {}).get("user_id") or chat_id
-                    payload = (ev.get("payload") or ev.get("start_payload") or "").strip()
-                    log.info("[MAX] запуск бота: chat_id=%s payload=%r", chat_id, payload)
-                    if not chat_id:
-                        continue
-                    if payload in ("vri", "mit"):
-                        await show_form(client, chat_id, payload)
-                    elif OWNER_ID and not is_owner(user_id):
-                        await send_tracked(client, chat_id, GATE_TEXT)
-                    else:
-                        await show_menu(client, chat_id)
-                elif typ == "bot_added":
-                    chat_id = ev.get("chat_id") or (ev.get("chat") or {}).get("chat_id")
-                    if chat_id:
-                        log.info("[CHANNEL] бот добавлен в чат: chat_id=%s", chat_id)
-                        await publish_channel_form(client, chat_id)
-                elif typ in ("bot_removed", "dialog_cleared", "dialog_removed"):
-                    chat_id = ev.get("chat_id") or (ev.get("chat") or {}).get("chat_id") \
-                              or ev.get("user_id")
-                    log.info("[MAX] %s: chat_id=%s — состояние сброшено", typ, chat_id)
-                    user_state.pop(chat_id, None)
-                    own_msgs.pop(chat_id, None)
-                    channels_state.pop(chat_id, None) if typ == "bot_removed" else None
-                    if typ == "bot_removed":
-                        save_channels()
-                else:
-                    log.info("[MAX] событие без обработки: %s", typ)
-            except Exception:
-                log.exception("Ошибка обработки обновления")
+            log.error(f"[CLEANUP] ошибка цикла очистки: {e}")
+
+
+# ---------------------------------------------------------------- низкоуровневые отправки
+
+async def send_raw(session, chat_id, text, attachments=None):
+    status, data = await req(session, "POST", "/messages",
+                             params={"chat_id": chat_id},
+                             json_body={"text": text, "attachments": attachments or []})
+    if status != 200:
+        log.error(f"[MAX] отправка не прошла: status={status} resp={log_json(data, 600)}")
+    return data
+
+
+async def send_tracked(session, chat_id, st, text, attachments=None):
+    data = await send_raw(session, chat_id, text, attachments)
+    mid = extract_mid(data)
+    if mid:
+        st.setdefault("mids", []).append(mid)
+    else:
+        log.error(f"[MAX] не получил mid из ответа: {log_json(data, 400)}")
+    return [mid] if mid else []
+
+
+async def delete_message(session, chat_id, mid):
+    if not mid:
+        return
+    status, data = await req(session, "DELETE", "/messages",
+                             params={"chat_id": chat_id, "message_id": mid})
+    if status not in (200, 404):
+        log.error(f"[MAX] удаление не прошло: status={status} mid={mid} resp={log_json(data, 300)}")
+
+
+async def answer_callback(session, callback_id, text):
+    if not callback_id:
+        return
+    status, _ = await req(session, "POST", "/answers", params={"callback_id": callback_id},
+                          json_body={"message": {"text": text or ""}})
+    if status != 200:
+        log.error(f"[MAX] answer не прошёл: status={status}")
+
+
+# ---------------------------------------------------------------- стартовые проверки
+
+async def probe():
+    try:
+        addr = socket.getaddrinfo("fgis.gost.ru", 443, proto=socket.IPPROTO_TCP)[0][4][0]
+        log.info(f"[PROBE] DNS ок: fgis.gost.ru -> {addr}")
+    except Exception as e:
+        log.error(f"[PROBE] DNS не разрешился: {e}")
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection("fgis.gost.ru", 443), timeout=10)
+        w.close()
+        log.info("[PROBE] TCP-соединение с fgis.gost.ru:443 установлено")
+    except Exception as e:
+        log.error(f"[PROBE] TCP-соединение не установлено: {type(e).__name__}: {e}")
+
+
+async def main():
+    if not TOKEN:
+        log.error("MAX_BOT_TOKEN не задан! Укажите переменную окружения в Bothhost.")
+        sys.exit(1)
+    if aiohttp is None:
+        log.error("не установлен aiohttp — проверьте requirements.txt")
+        sys.exit(1)
+    timeout = aiohttp.ClientTimeout(total=65)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        status, me = await req(session, "GET", "/me")
+        if status != 200:
+            log.error(f"[MAX] /me не прошёл: status={status} — проверьте MAX_BOT_TOKEN")
+            sys.exit(1)
+        log.info(f"Бот: {me.get('name')} (@{me.get('username')})")
+        log.info("Бот запущен, жду обновления...")
+        await probe()
+        c = load_counter()
+        if c is not None:
+            counter["count"] = c
+        load_channel()
+        if CHANNEL_ENV:
+            channel["chat_id"] = int(CHANNEL_ENV) if CHANNEL_ENV.lstrip("-").isdigit() else CHANNEL_ENV
+        await restore_counter_from_channel(session)
+        if CHANNEL_ENV and not channel.get("form_mid"):
+            await publish_channel_form(session, channel["chat_id"])
+        asyncio.create_task(cleanup_loop(session))
+        marker = None
+        while True:
+            status, data = await req(session, "GET", "/updates", params={"marker": marker}, timeout_s=45)
+            updates = data.get("updates", []) if isinstance(data, dict) else []
+            log.info(f"[MAX] получено обновлений: {len(updates)}")
+            if isinstance(data, dict) and data.get("marker"):
+                marker = data["marker"]
+            for u in updates:
+                try:
+                    log.info(f"[MAX] событие: {log_json(u, 2500)}")
+                    ut = u.get("update_type", "")
+                    if ut == "message_callback" or "callback" in u:
+                        await on_callback(session, u.get("callback") or {})
+                    elif ut == "message_created":
+                        await on_message(session, u.get("message") or {})
+                    elif ut == "bot_started":
+                        await on_bot_started(session, u)
+                    elif ut == "bot_added":
+                        cid = u.get("chat_id")
+                        log.info(f"[CHANNEL] бот добавлен в чат: chat_id={cid} is_channel={u.get('is_channel')}")
+                        if u.get("is_channel"):
+                            await publish_channel_form(session, cid)
+                    elif ut == "bot_removed":
+                        cid = u.get("chat_id")
+                        if u.get("is_channel") and cid == channel.get("chat_id"):
+                            channel["chat_id"], channel["form_mid"] = None, None
+                            save_channel()
+                        states.pop(cid, None)
+                        log.info(f"[MAX] bot_removed: chat_id={cid} — состояние сброшено")
+                    elif ut in ("dialog_removed", "dialog_cleared"):
+                        states.pop(u.get("chat_id"), None)
+                except Exception as e:
+                    log.error(f"Ошибка обработки обновления: {type(e).__name__}: {e}")
+            await asyncio.sleep(25)
+
+
+counter = {"count": None}
+channel = {"chat_id": None, "form_mid": None}
+states = {}
+pending = {}
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("остановлено вручную")
+    except Exception as e:
+        log.error(f"Фатальная ошибка: {type(e).__name__}: {e}")
+        raise
