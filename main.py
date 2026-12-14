@@ -757,11 +757,30 @@ def result_kbd(kind):
     ]]
 
 def extract_mid(resp):
+     """Достаёт mid из ответа API: терпит и dict, и str, и вложенные варианты."""
+    if resp is None:
+        return ""
+    if isinstance(resp, str):
+        try:
+            resp = json.loads(resp)
+        except Exception:
+            return ""
     if not isinstance(resp, dict):
         return ""
     m = resp.get("message") or resp
-    body = m.get("body") or {}
-    return str(body.get("mid") or m.get("mid") or "")
+    if isinstance(m, str):
+        try:
+            m = json.loads(m)
+        except Exception:
+            m = {}
+    if not isinstance(m, dict):
+        return ""
+    body = m.get("body")
+    if isinstance(body, dict):
+        mid = body.get("mid") or m.get("mid") or ""
+    else:
+        mid = m.get("mid") or ""
+    return str(mid or "")
 
 async def send_tracked(client, chat_id, text, keyboard=None):
     resp = await client.send(chat_id, text, keyboard)
