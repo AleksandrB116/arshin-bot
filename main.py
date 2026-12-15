@@ -33,7 +33,7 @@ from urllib.parse import quote
 API = "https://botapi.max.ru"
 FGIS = "https://fgis.gost.ru/fundmetrology"
 TOKEN = (os.environ.get("MAX_BOT_TOKEN") or "").strip()
-log.info(f"[TOKEN] длина={len(TOKEN)}, начало={TOKEN[:4]}, конец={TOKEN[-4:]}")
+print(f"[TOKEN] длина={len(TOKEN)}, начало={TOKEN[:4]}, конец={TOKEN[-4:]}", flush=True)
 OWNER_ID = int((os.environ.get("OWNER_ID") or "0").strip() or "0")
 CHANNEL_ENV = (os.environ.get("CHANNEL_CHAT_ID") or "").strip()
 BOT_USERNAME = (os.environ.get("BOT_USERNAME") or "se15184085_bot").strip()
