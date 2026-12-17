@@ -12,7 +12,7 @@
 - честный счётчик найденного, варианты написания типа, даты с точностью до года/месяца/дня.
 
 Переменные окружения (Bothhost -> Environment):
-  MAX_BOT_TOKEN     - токен бота (обязателен)
+  MAX_TOKEN     - токен бота (обязателен)
   OWNER_ID          - user_id владельца (личный чат работает без канала)
   CHANNEL_CHAT_ID   - chat_id канала (необязательно: можно положиться на bot_added)
   BOT_USERNAME      - username бота для диплинков (по умолчанию se15184085_bot)
@@ -30,7 +30,7 @@ import time
 from datetime import date
 from urllib.parse import quote
 
-API = "https://botapi.max.ru"
+API = "https://platform-api2.max.ru"
 FGIS = "https://fgis.gost.ru/fundmetrology"
 TOKEN = (os.environ.get("MAX_TOKEN") or os.environ.get("MAX_BOT_TOKEN") or "").strip()
 print(f"[TOKEN] длина={len(TOKEN)}, начало={TOKEN[:4]}, конец={TOKEN[-4:]}", flush=True)
@@ -59,9 +59,8 @@ logging.basicConfig(level=logging.INFO,
 
 def api_url(path, **params):
     params = {k: v for k, v in params.items() if v not in (None, "")}
-    params.setdefault("access_token", TOKEN)
     qs = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
-    return f"{API}{path}?{qs}"
+    return f"{API}{path}" + (f"?{qs}" if qs else "")
 
 
 def log_json(obj, limit=2000):
@@ -72,13 +71,16 @@ def log_json(obj, limit=2000):
     return s if len(s) <= limit else s[:limit] + "…"
 
 
-async def req(session, method, path, params=None, json_body=None, timeout_s=60):
+async def req(session, method, path, params=None, json_body=None, timeout_s=60, _no_ssl=False):
     url = api_url(path, **(params or {}))
     kw = {}
     if aiohttp is not None and hasattr(aiohttp, "ClientTimeout"):
         kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
     if json_body is not None:
         kw["json"] = json_body
+    kw["headers"] = {"Authorization": TOKEN}
+    if _no_ssl:
+        kw["ssl"] = False
     try:
         async with session.request(method, url, **kw) as resp:
             txt = await resp.text()
@@ -88,6 +90,9 @@ async def req(session, method, path, params=None, json_body=None, timeout_s=60):
                 data = txt
             return resp.status, data
     except Exception as e:
+        if not _no_ssl and ("SSL" in type(e).__name__ or "certificate" in str(e).lower()):
+            log.error(f"[NET] SSL: {type(e).__name__}: {e} — повтор без проверки сертификата")
+            return await req(session, method, path, params, json_body, timeout_s, _no_ssl=True)
         log.error(f"[NET] {method} {path} -> {type(e).__name__}: {e}")
         return 0, {}
 
