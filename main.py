@@ -72,7 +72,7 @@ def log_json(obj, limit=2000):
 
 
 async def req(session, method, path, params=None, json_body=None, timeout_s=60, _no_ssl=False):
-    url = api_url(path, **(params or {}))
+    url = path if path.startswith("http") else api_url(path, **(params or {}))
     kw = {}
     if aiohttp is not None and hasattr(aiohttp, "ClientTimeout"):
         kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
@@ -558,7 +558,7 @@ async def run_search(session, chat_id, st, fields, mode):
     raw_count, items, used = 0, [], 0
     for p in casc:
         log.info(f"[ARSHIN] GET {path} {log_json(p)}")
-        status, data = await req(session, "GET", path, params=p)
+        status, data = await req(session, "GET", f"{FGIS}{path}", params=p)
         log.info(f"[ARSHIN] status={status}")
         if status == 200:
             log.info(f"[ARSHIN] BODY: {log_json(data, 1500)}")
