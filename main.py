@@ -58,9 +58,10 @@ logging.basicConfig(level=logging.INFO,
 # ---------------------------------------------------------------- утилиты MAX
 
 def api_url(path, **params):
-    params = {k: v for k, v in params.items() if v not in (None, "")}
-    qs = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
-    return f"{API}{path}" + (f"?{qs}" if qs else "")
+     base = path if path.startswith("http") else f"{API}{path}"
+     params = {k: v for k, v in params.items() if v not in (None, "")}
+     qs = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
+     return base + (f"?{qs}" if qs else "")
 
 
 def log_json(obj, limit=2000):
@@ -72,7 +73,7 @@ def log_json(obj, limit=2000):
 
 
 async def req(session, method, path, params=None, json_body=None, timeout_s=60, _no_ssl=False):
-    url = path if path.startswith("http") else api_url(path, **(params or {}))
+    url = api_url(path, **(params or {}))
     kw = {}
     if aiohttp is not None and hasattr(aiohttp, "ClientTimeout"):
         kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
