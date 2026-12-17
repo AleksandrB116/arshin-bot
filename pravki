@@ -12,7 +12,7 @@
 - честный счётчик найденного, варианты написания типа, даты с точностью до года/месяца/дня.
 
 Переменные окружения (Bothhost -> Environment):
-  MAX_TOKEN     - токен бота (обязателен)
+  MAX_TOKEN         - токен бота (обязателен)
   OWNER_ID          - user_id владельца (личный чат работает без канала)
   CHANNEL_CHAT_ID   - chat_id канала (необязательно: можно положиться на bot_added)
   BOT_USERNAME      - username бота для диплинков (по умолчанию se15184085_bot)
@@ -58,10 +58,10 @@ logging.basicConfig(level=logging.INFO,
 # ---------------------------------------------------------------- утилиты MAX
 
 def api_url(path, **params):
-     base = path if path.startswith("http") else f"{API}{path}"
-     params = {k: v for k, v in params.items() if v not in (None, "")}
-     qs = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
-     return base + (f"?{qs}" if qs else "")
+    base = path if path.startswith("http") else f"{API}{path}"
+    params = {k: v for k, v in params.items() if v not in (None, "")}
+    qs = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
+    return base + (f"?{qs}" if qs else "")
 
 
 def log_json(obj, limit=2000):
@@ -278,6 +278,8 @@ def parse_query(text, mode):
             continue
         if not f["name"]:
             f["name"] = tok
+        elif not f["org"]:
+            f["org"] = tok
     # умные поправки (только для неметок)
     if f["type_"] and "type_" not in labeled and not looks_type(f["type_"]):
         if not f["name"]:
@@ -452,23 +454,17 @@ def fmt_mit_card(i):
     ]
     if i.get("modification"):
         lines.append(f"  🧩 Модификации: {i['modification'][:200]}")
+    lines.append(f"  🔗 [Открыть реестр СИ в ФГИС]({FGIS}/registry/4)")
     return "\n".join(lines)
 
 
-def build_results_text(raw_count, kept, hidden_word, mode):
+def build_results_text(raw_count, shown, mode):
     head = []
-    if raw_count > RESULTS_LIMIT:
-        head.append(f"🔎 Найдено записей: {raw_count}. Выданы первые {RESULTS_LIMIT} — стоит уточнить "
-                    f"дополнительные данные (тип, дату, поверителя), чтобы сузить поиск.")
+    if raw_count > shown:
+        head.append(f"🔎 Найдено записей: {raw_count}. Показаны первые {shown}. "
+                    f"Уточните данные (тип, дату, поверителя), чтобы сузить поиск.")
     elif raw_count > 0:
         head.append(f"🔎 Найдено записей: {raw_count}.")
-    if raw_count > 0 and kept:
-        head.append(f"После уточнения по вашим данным: {len(kept)}.")
-    if raw_count > 0 and not kept:
-        head.append(f"Найдено записей: {raw_count}, но после уточнения по вашим данным "
-                    f"совпадений — 0. Проверьте написание и уточните данные.")
-    if hidden_word:
-        head.append(hidden_word)
     return "\n\n".join(head) if head else "Ничего не найдено."
 
 
@@ -559,8 +555,11 @@ async def run_search(session, chat_id, st, fields, mode):
     raw_count, items, used = 0, [], 0
     for p in casc:
         log.info(f"[ARSHIN] GET {path} {log_json(p)}")
-        status, data = await req(session, "GET", f"{FGIS}{path}", params=p)
+        status, data = await req(session, "GET", f"{FGIS}{path}", params=p, timeout_s=25)
         log.info(f"[ARSHIN] status={status}")
+         if status in (502, 503, 504):
+            await asyncio.sleep(2)
+            status, data = await req(session, "GET", f"{FGIS}{path}", params=p, timeout_s=25)
         if status == 200:
             log.info(f"[ARSHIN] BODY: {log_json(data, 1500)}")
             r = data.get("result") or {}
@@ -577,10 +576,9 @@ async def run_search(session, chat_id, st, fields, mode):
         await update_channel_form(session)
         return
     kept = local_filter(items, fields, mode)
-    hidden = ""
-    if raw_count > len(items):
-        hidden = f"(показана первая страница из {raw_count})"
-    text = build_results_text(raw_count, kept, hidden, mode)
+    if not kept and items:
+        kept = items[:RESULTS_LIMIT]
+    text = build_results_text(raw_count, len(kept[:RESULTS_LIMIT]), mode)
     cards = [fmt_vri_card(i) for i in kept[:RESULTS_LIMIT]] if mode == "vri" \
         else [fmt_mit_card(i) for i in kept[:RESULTS_LIMIT]]
     if cards:
@@ -734,6 +732,10 @@ async def on_callback(session, cb):
         await send_tracked(session, chat_id, st, FORM_VRI if st["mode"] == "vri" else FORM_MIT)
     elif payload.startswith("find:"):
         tail = payload[5:]
+        now_t = time.time()
+        if now_t - st.get("last_find", 0) < 10:
+            return
+        st["last_find"] = now_t
         p = pending.pop(tail, None)
         if p is None and tail in ("vri", "mit") and st.get("fields"):
             p = {"chat_id": chat_id, "fields": st["fields"], "mode": tail}
@@ -921,7 +923,7 @@ async def main():
                         states.pop(u.get("chat_id"), None)
                 except Exception as e:
                     log.error(f"Ошибка обработки обновления: {type(e).__name__}: {e}")
-            await asyncio.sleep(25)
+            await asyncio.sleep(3)
 
 
 counter = {"count": None}
