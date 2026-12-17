@@ -862,7 +862,8 @@ async def main():
         log.error("не установлен aiohttp — проверьте requirements.txt")
         sys.exit(1)
     timeout = aiohttp.ClientTimeout(total=65)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout,
+                                     connector=aiohttp.TCPConnector(ssl=False)) as session:
         status, me = await req(session, "GET", "/me")
         if status != 200:
             log.error(f"[MAX] /me не прошёл: status={status} — проверьте MAX_BOT_TOKEN")
@@ -892,7 +893,10 @@ async def main():
                     log.info(f"[MAX] событие: {log_json(u, 2500)}")
                     ut = u.get("update_type", "")
                     if ut == "message_callback" or "callback" in u:
-                        await on_callback(session, u.get("callback") or {})
+                        cb = u.get("callback") or {}
+                        if isinstance(cb, dict) and not cb.get("message") and u.get("message"):
+                            cb["message"] = u["message"]
+                        await on_callback(session, cb)
                     elif ut == "message_created":
                         await on_message(session, u.get("message") or {})
                     elif ut == "bot_started":
