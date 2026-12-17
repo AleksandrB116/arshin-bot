@@ -832,8 +832,9 @@ async def delete_message(session, chat_id, mid):
 async def answer_callback(session, callback_id, text):
     if not callback_id:
         return
-    status, _ = await req(session, "POST", "/answers", params={"callback_id": callback_id},
-                          json_body={"message": {"text": text or ""}})
+    status, _ = await req(session, "POST", "/answers",
+                          json_body={"callback_id": callback_id,
+                                     "message": {"text": text or ""}})
     if status != 200:
         log.error(f"[MAX] answer не прошёл: status={status}")
 
@@ -874,6 +875,8 @@ async def main():
         c = load_counter()
         if c is not None:
             counter["count"] = c
+        if counter["count"] is None:
+            counter["count"] = 0
         load_channel()
         if CHANNEL_ENV:
             channel["chat_id"] = int(CHANNEL_ENV) if CHANNEL_ENV.lstrip("-").isdigit() else CHANNEL_ENV
