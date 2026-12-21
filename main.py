@@ -565,7 +565,11 @@ def parse_input(raw, fields):
                 result["год выпуска"] = val
             del result[f]
     for f, val in list(result.items()):
-        if val and _looks_like_year(val) and "год выпуска" not in fields and f != "дата":
+        if val and _looks_like_year(val) and "год выпуска" not in fields:
+            if f == "дата":
+                continue
+            if "дата" in fields and "дата" not in result:
+                result["дата"] = val
             del result[f]
     if "производитель" in fields and not result.get("производитель"):
         for f in ("наименование", "тип"):
