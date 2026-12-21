@@ -41,6 +41,7 @@ CHANNEL_LINK = (os.environ.get("CHANNEL_LINK") or "https://max.ru/channel_metrol
 CLEANUP_MIN = float((os.environ.get("CLEANUP_MINUTES") or "15").strip() or "15")
 RESULTS_LIMIT = 10          # сколько карточек выдавать
 PAGE_ROWS = 20              # размер страницы запроса к АРШИНУ
+FGIS_PAUSE = 0.6            # пауза между запросами к ФГИС (троттлинг)
 HERE = os.path.dirname(os.path.abspath(__file__))
 COUNTER_FILE = os.path.join(HERE, "counter.json")
 CHANNEL_FILE = os.path.join(HERE, "channel.json")
@@ -54,6 +55,8 @@ log = logging.getLogger("bot")
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s INFO %(message)s",
                     datefmt="%Y-%m-%d %H:%M:%S")
+
+_last_fgis = [0.0]          # время последнего запроса к ФГИС (для троттлинга)
 
 # ---------------------------------------------------------------- утилиты MAX
 
@@ -79,9 +82,12 @@ async def req(session, method, path, params=None, json_body=None, timeout_s=60, 
         kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
     if json_body is not None:
         kw["json"] = json_body
-    kw["headers"] = {"Authorization": TOKEN,
-                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                     "Accept": "application/json"}
+    headers = {"Authorization": TOKEN}
+    if "fgis.gost.ru" in url:
+        # ФГИС отвечает стабильно только на браузерный User-Agent (как в быстрой версии)
+        headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        headers["Accept"] = "application/json"
+    kw["headers"] = headers
     if _no_ssl:
         kw["ssl"] = False
     try:
@@ -268,10 +274,6 @@ def parse_query(text, mode):
             if not f["org"]:
                 f["org"] = tok
             continue
-        if mode == "mit" and tok.isupper() and tok.isalpha() and 2 <= len(tok) <= 20:
-            if not f["org"]:
-                f["org"] = tok
-            continue
         if re.fullmatch(r"[0-9\-/]{1,25}", tok):
             if not f["num"]:
                 f["num"] = tok
@@ -389,13 +391,13 @@ def vri_cascade(f):
         sets.append(dict(base))
     if base:
         sets.append(dict(base))
+    # полнотекстовые фолбэки (как в быстрой версии)
+    if f["num"]:
+        sets.append({"search": f["num"]})
+    if f["type_"]:
+        sets.append({"search": f["type_"]})
     if not sets:
         sets.append({"rows": PAGE_ROWS})
-    # полнотекстовые фолбэки (из быстрой версии)
-    if f["num"]:
-        sets.append({"search": f["num"], "rows": PAGE_ROWS})
-    if f["type_"]:
-        sets.append({"search": f["type_"], "rows": PAGE_ROWS})
     out, seen = [], set()
     for p in sets:
         p["rows"] = PAGE_ROWS
@@ -407,9 +409,9 @@ def vri_cascade(f):
 
 
 def mit_cascade(f):
-    # Госреестр: работает только полнотекстовый search (проверено быстрой версией)
+    # Госреестр ищем только полнотекстовым search (проверено на практике)
     sets = []
-    for q in (f["mit_num"], f["type_"], f["name"], f["org"]):
+    for q in (f["mit_num"], f["type_"], f["name"], f["org"], f["num"]):
         if q:
             sets.append({"rows": PAGE_ROWS, "search": q})
     out, seen = [], set()
@@ -542,24 +544,18 @@ def back_kbd():
 
 # ---------------------------------------------------------------- бизнес-логика
 
-_last_fgis = [0.0]
-
-
-async def fgis_throttle():
-    """Пауза между запросами к ФГИС: не чаще одного запроса в 0,6 с."""
-    now = time.monotonic()
-    await asyncio.sleep(max(0.0, 0.6 - (now - _last_fgis[0])))
-    _last_fgis[0] = time.monotonic()
-
-
 async def run_search(session, chat_id, st, fields, mode):
-    counter["count"] += 1
+    counter["count"] = (counter["count"] or 0) + 1
     save_counter()
     path = "/eapi/vri" if mode == "vri" else "/eapi/mit"
     casc = vri_cascade(fields) if mode == "vri" else mit_cascade(fields)
     raw_count, items, used = 0, [], 0
     for p in casc:
-        await fgis_throttle()
+        # троттлинг: не бьём по ФГИС чаще, чем раз в 0.6 с
+        wait = FGIS_PAUSE - (time.monotonic() - _last_fgis[0])
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_fgis[0] = time.monotonic()
         log.info(f"[ARSHIN] GET {path} {log_json(p)}")
         status, data = await req(session, "GET", f"{FGIS}{path}", params=p, timeout_s=25)
         log.info(f"[ARSHIN] status={status}")
@@ -590,6 +586,7 @@ async def run_search(session, chat_id, st, fields, mode):
         else [fmt_mit_card(i) for i in kept[:RESULTS_LIMIT]]
     if cards:
         text += "\n\n" + "\n\n".join(cards)
+    log.info(f"[MAX] ответ: {len(cards)} карточек, длина текста {len(text)}")
     await send_tracked(session, chat_id, st, text, CLEAN_KBD)
     await update_channel_form(session)
 
@@ -598,6 +595,10 @@ async def update_channel_form(session):
     """Обновляет закреплённую форму канала (счётчик обращений)."""
     cid, mid = channel.get("chat_id"), channel.get("form_mid")
     if not cid or not mid:
+        if not update_channel_form._warned:
+            update_channel_form._warned = True
+            log.warning(f"[CHANNEL] счётчик не обновляется: chat_id={cid}, form_mid={mid}. "
+                        f"Задайте CHANNEL_CHAT_ID в Bothhost — бот опубликует форму и запомнит её.")
         return
     try:
         status, data = await req(session, "PUT", "/messages",
@@ -607,9 +608,11 @@ async def update_channel_form(session):
             log.info(f"[CHANNEL] форма обновлена: счётчик {counter['count']}")
         else:
             log.error(f"[CHANNEL] редактирование формы не прошло: status={status} "
-                      f"(нужно право «Редактировать сообщения»)")
+                      f"resp={log_json(data, 300)} (нужно право «Редактировать сообщения»)")
     except Exception as e:
         log.error(f"[CHANNEL] ошибка обновления формы: {e}")
+
+update_channel_form._warned = False
 
 
 async def publish_channel_form(session, chat_id):
@@ -647,22 +650,33 @@ def load_channel():
 
 
 async def restore_counter_from_channel(session):
-    if counter.get("count") is not None:
-        return
+    """Ищет закреплённую форму в последних сообщениях канала:
+    восстанавливает и счётчик, и mid формы (после пересборки файлы теряются)."""
     cid = CHANNEL_ENV or (channel.get("chat_id") and str(channel.get("chat_id")))
     if not cid:
+        log.warning("[CHANNEL] chat_id канала неизвестен: задайте CHANNEL_CHAT_ID в Bothhost")
         return
     try:
         status, data = await req(session, "GET", f"/chats/{cid}/messages", params={"count": 30})
+        if status != 200:
+            log.warning(f"[COUNTER] список сообщений канала не получен: status={status}")
+            return
         for m in (data.get("messages") or []):
             body = m.get("body") if isinstance(m.get("body"), dict) else {}
             t = body.get("text") or ""
+            mid = body.get("mid") or ""
             mm = re.search(r"Обращений к боту:\s*(\d+)", t)
             if mm:
-                counter["count"] = int(mm.group(1))
-                log.info(f"[COUNTER] восстановлен из канала: {counter['count']}")
-                save_counter()
+                if counter.get("count") is None:
+                    counter["count"] = int(mm.group(1))
+                    log.info(f"[COUNTER] восстановлен из канала: {counter['count']}")
+                    save_counter()
+                if not channel.get("form_mid") and mid:
+                    channel["chat_id"], channel["form_mid"] = cid, mid
+                    save_channel()
+                    log.info(f"[CHANNEL] форма найдена в канале: mid={mid} — счётчик будет обновляться")
                 return
+        log.info("[COUNTER] закреплённая форма не найдена в последних сообщениях канала")
     except Exception as e:
         log.error(f"[COUNTER] не смог восстановить из канала: {e}")
 
@@ -814,7 +828,7 @@ async def cleanup_loop(session):
 async def send_raw(session, chat_id, text, attachments=None):
     status, data = await req(session, "POST", "/messages",
                              params={"chat_id": chat_id},
-                             json_body={"text": text, "attachments": attachments or []})
+                             json_body={"text": text[:4000], "attachments": attachments or []})
     if status != 200:
         log.error(f"[MAX] отправка не прошла: status={status} resp={log_json(data, 600)}")
     return data
@@ -842,9 +856,9 @@ async def delete_message(session, chat_id, mid):
 async def answer_callback(session, callback_id, text):
     if not callback_id:
         return
+    # формат из быстрой версии: только callback_id, без вложенной message (иначе 400)
     status, _ = await req(session, "POST", "/answers",
-                          json_body={"callback_id": callback_id,
-                                     "message": {"text": text or ""}})
+                          json_body={"callback_id": callback_id})
     if status != 200:
         log.error(f"[MAX] answer не прошёл: status={status}")
 
@@ -890,6 +904,8 @@ async def main():
         load_channel()
         if CHANNEL_ENV:
             channel["chat_id"] = int(CHANNEL_ENV) if CHANNEL_ENV.lstrip("-").isdigit() else CHANNEL_ENV
+        log.info(f"[CHANNEL] старт: chat_id={channel.get('chat_id')} form_mid={channel.get('form_mid')} "
+                 f"счётчик={counter['count']}")
         await restore_counter_from_channel(session)
         if CHANNEL_ENV and not channel.get("form_mid"):
             await publish_channel_form(session, channel["chat_id"])
