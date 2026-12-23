@@ -1,36 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX). BUILD 2026-12-23-16.3
+Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX). BUILD 2026-12-23-16.4
 
 Возможности:
 - поиск записей о поверке (/eapi/vri) и типов СИ в Госреестре (/eapi/mit);
-- стартовая форма в канале (диплинки, публикация и закрепление автоматически);
-- счётчик обращений к боту (в закреплённой форме канала);
-- доступ только для подписчиков канала (личный чат владельца — всегда открыт);
-- сессия личного чата: через SESSION_MINUTES минут прямые запросы закрываются;
-- автоочистка личного чата: бот удаляет свои сообщения по таймеру;
-- поиск по свидетельству о поверке (номер -> прямая ссылка на запись);
-- при зав. № сначала СЕРВЕРНЫЙ комбинированный фильтр (номер+тип+даты);
-- для короткого номера без типа — серверно номер+год, перебор последних лет;
-- фолбэк «только по зав. №» — только когда кроме номера ничего не задано;
-- Госреестр: сначала поиск всеми терминами сразу, потом по одному;
-- без даты поиск поверок идёт за последние YEAR_BACK лет с объединением результатов;
-- guard: если ФГИС не применил фильтры (count > 100000), шаг пропускается;
-- ретраи на 408/таймаут/502/503/504 (3 попытки), таймаут ФГИС 12 с;
-- пагинация по зав. № (параметр start) до NUM_MAX_ITEMS записей;
-- сортировка результатов поверок по дате (свежие сверху).
+- ВСЕ введённые данные уходят СЕРВЕРНЫМИ фильтрами в ФГИС (номер, тип, даты,
+  поверитель) — АРШИН сам сортирует; локальный фильтр только уплотняет выдачу;
+- без даты — серверный перебор лет (ФГИС без дат ищет только свежие записи);
+- свидетельство о поверке: прямая запись с нормализацией вложенного формата;
+- счётчик обращений, подписчики канала, сессия, автоочистка — как раньше;
+- ретраи на 408/таймаут/502/503/504 (3 попытки), таймаут ФГИС 12 с.
 
 Переменные окружения (Bothhost -> Environment):
-  MAX_TOKEN         - токен бота (обязателен)
-  OWNER_ID          - user_id владельца (личный чат владельца без проверки подписки)
-  CHANNEL_CHAT_ID   - chat_id канала (необязательно: можно положиться на bot_added)
-  CHANNEL_FORM_MID  - mid формы в канале (если бот сам опубликовать не смог)
-  BOT_USERNAME      - username бота для диплинков (по умолчанию se15184085_bot)
-  CHANNEL_LINK      - ссылка на канал (по умолчанию https://max.ru/channel_metrology_ru)
-  CLEANUP_MINUTES   - минуты до автоочистки сообщений (по умолчанию 15)
-  SESSION_MINUTES   - минуты жизни сессии личного чата (по умолчанию 5)
-  YEAR_BACK         - на сколько лет назад искать без даты (по умолчанию 6)
-  FGIS_TIMEOUT      - таймаут запроса к ФГИС, сек (по умолчанию 12)
+  MAX_TOKEN, OWNER_ID, CHANNEL_CHAT_ID, CHANNEL_FORM_MID, BOT_USERNAME,
+  CHANNEL_LINK, CLEANUP_MINUTES, SESSION_MINUTES, YEAR_BACK, FGIS_TIMEOUT
 """
 import asyncio
 import json
@@ -58,15 +41,15 @@ YEAR_BACK = int((os.environ.get("YEAR_BACK") or "6").strip() or "6")
 FGIS_TIMEOUT = float((os.environ.get("FGIS_TIMEOUT") or "12").strip() or "12")
 RESULTS_LIMIT = 10          # сколько карточек выдавать
 PAGE_ROWS = 20              # размер страницы запроса к АРШИНУ
-NUM_MAX_PAGES = 10          # максимум страниц при запросе «только по зав. №»
-NUM_MAX_ITEMS = 200         # сколько записей по номеру загружать максимум
+NUM_MAX_PAGES = 10          # максимум страниц при пагинации
+NUM_MAX_ITEMS = 200         # сколько записей загружать максимум
 FGIS_PAUSE = 0.6            # пауза между запросами к ФГИС (троттлинг)
 GUARD_COUNT = 100000        # порог «фильтры не применились»
 HERE = os.path.dirname(os.path.abspath(__file__))
 COUNTER_FILE = os.path.join(HERE, "counter.json")
 CHANNEL_FILE = os.path.join(HERE, "channel.json")
 
-BUILD = "BUILD 2026-12-23-16.3"
+BUILD = "BUILD 2026-12-23-16.4"
 
 try:
     import aiohttp
@@ -78,7 +61,7 @@ logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s INFO %(message)s",
                     datefmt="%Y-%m-%d %H:%M:%S")
 
-_last_fgis = [0.0]          # время последнего запроса к ФГИС (для троттлинга)
+_last_fgis = [0.0]
 
 # ---------------------------------------------------------------- утилиты MAX
 
@@ -107,7 +90,6 @@ async def req(session, method, path, params=None, json_body=None, timeout_s=60,
         kw["json"] = json_body
     headers = {"Authorization": TOKEN}
     if "fgis.gost.ru" in url:
-        # ФГИС отвечает стабильно только на браузерный User-Agent
         headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         headers["Accept"] = "application/json"
     if _bearer:
@@ -122,7 +104,6 @@ async def req(session, method, path, params=None, json_body=None, timeout_s=60,
                 data = json.loads(txt) if txt else {}
             except Exception:
                 data = txt
-            # фолбэк: если MAX не принял голый токен — пробуем Bearer
             if resp.status == 401 and not _bearer and "fgis.gost.ru" not in url:
                 log.warning("[MAX] 401 на голый токен — повтор с Bearer")
                 return await req(session, method, path, params, json_body, timeout_s,
@@ -161,7 +142,6 @@ async def fgis_get(session, path, params=None):
 
 
 def extract_mid(resp):
-    """Достаёт mid из ответа API: терпит dict, str, вложенные варианты."""
     try:
         r = resp if isinstance(resp, dict) else json.loads(resp)
     except Exception:
@@ -209,6 +189,57 @@ def detect_cert(text):
 def cert_vri_id(cert):
     tail = cert.rsplit("/", 1)[-1]
     return f"1-{tail}" if tail.isdigit() else tail
+
+
+def deep_find_key(obj, keys):
+    """Рекурсивно ищет первое непустое значение по набору имён ключей."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in keys and v not in (None, "", []):
+                return v
+        for v in obj.values():
+            r = deep_find_key(v, keys)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for it in obj:
+            r = deep_find_key(it, keys)
+            if r is not None:
+                return r
+    return None
+
+
+def normalize_vri_direct(data):
+    """Прямая запись /eapi/vri/{id} приходит в вложенном формате
+    (result.miInfo.singleMI.mitypeType, manufactureNum, …). Приводит её к
+    формату карточки. None — если записи в ответе нет."""
+    r = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(r, dict):
+        return None
+    mi = r.get("miInfo")
+    if not isinstance(mi, dict):
+        return None
+    sm = mi.get("singleMI") if isinstance(mi.get("singleMI"), dict) else mi
+    it = {
+        "mit_notation": sm.get("mitypeType") or "",
+        "mit_title": sm.get("mitypeTitle") or "",
+        "mit_number": sm.get("mitypeNumber") or "",
+        "mi_number": str(sm.get("manufactureNum") or sm.get("mi_number") or ""),
+        "mi_modification": sm.get("modification") or sm.get("mi_modification") or "",
+    }
+    org = deep_find_key(r, {"orgtitle", "org_title", "verificationorgtitle"})
+    it["org_title"] = org if isinstance(org, str) else ""
+    vd = deep_find_key(r, {"verificationdate", "verification_date"})
+    it["verification_date"] = vd if isinstance(vd, str) else ""
+    vld = deep_find_key(r, {"validdate", "valid_date", "expirationdate"})
+    it["valid_date"] = vld if isinstance(vld, str) else ""
+    vid = deep_find_key(r, {"vriid", "vri_id"})
+    it["vri_id"] = str(vid) if vid not in (None, "") else ""
+    doc = deep_find_key(r, {"resultdocnum", "result_docnum", "docnum"})
+    it["result_docnum"] = doc if isinstance(doc, str) else ""
+    ap = deep_find_key(r, {"applicability", "applicable"})
+    it["applicability"] = ap
+    return it
 
 # ---------------------------------------------------------------- парсинг запроса
 
@@ -263,8 +294,6 @@ def looks_type(t):
 
 
 def type_variants(t):
-    """Варианты написания типа: как введено, ВЕРХНИЙ регистр, слитно/раздельно/через дефис,
-    плюс «голая» буквенная часть (ВВС-150 -> ВВС) — ФГИС хранит обозначение без модификации."""
     t = re.sub(r"\s+", " ", (t or "").strip())
     if not t:
         return []
@@ -283,7 +312,6 @@ def type_variants(t):
             out.append(ltr)
         if ltr and ltr.upper() not in out:
             out.append(ltr.upper())
-    # перестановки пробелов/дефисов для каждой формы
     extra = []
     for v in list(out):
         m2 = re.match(r"^([^\d]+)(\d.*)$", re.sub(r"[\-\s]+", "", v))
@@ -333,7 +361,6 @@ def parse_date_token(tok):
 
 
 def parse_query(text, mode):
-    """Разбирает свободный текст в поля. Метки «тип: …» уважаются всегда."""
     f = {"num": "", "type_": "", "name": "", "org": "", "mit_num": "", "date": None}
     labeled = set()
     txt = text or ""
@@ -391,7 +418,6 @@ def parse_query(text, mode):
             f["name"] = tok
         elif not f["org"]:
             f["org"] = tok
-    # умные поправки (только для неметок)
     if f["type_"] and "type_" not in labeled and not looks_type(f["type_"]) \
             and f["type_"].lower() not in COMMON_NAMES:
         if not f["name"]:
@@ -458,8 +484,8 @@ def type_match(item, variants):
 
 
 def local_filter(items, f, mode, relax=False):
-    """Фильтр выдачи. Если задан зав. № — номер обязателен всегда; остальное сужает.
-    relax=True: ослабить тип/наименование (используется, когда строгий фильтр всё отсёк)."""
+    """Фильтр выдачи для уплотнения сообщения. Используется только когда
+    серверных результатов больше, чем влезает в сообщение."""
     kept = []
     for it in items:
         if f["num"] and mode == "vri":
@@ -554,7 +580,6 @@ def channel_kbd():
 
 
 async def update_channel_form(session):
-    """Обновляет закреплённую форму канала (счётчик обращений)."""
     cid, mid = channel.get("chat_id"), channel.get("form_mid")
     if not cid or not mid:
         if not update_channel_form._warned:
@@ -584,7 +609,6 @@ async def publish_channel_form(session, chat_id):
                              json_body={"text": channel_form_text(), "attachments": channel_kbd()})
     mid = extract_mid(data)
     if not mid:
-        # запасной вариант: chat_id в теле, а не в query
         status, data = await req(session, "POST", "/messages",
                                  json_body={"chat_id": chat_id, "text": channel_form_text(),
                                             "attachments": channel_kbd()})
@@ -619,8 +643,6 @@ def load_channel():
 
 
 async def restore_counter_from_channel(session):
-    """Ищет закреплённую форму в последних сообщениях канала:
-    восстанавливает и счётчик, и mid формы (после пересборки файлы теряются)."""
     cid = CHANNEL_ENV or (channel.get("chat_id") and str(channel.get("chat_id")))
     if not cid:
         log.warning("[CHANNEL] chat_id канала неизвестен: задайте CHANNEL_CHAT_ID в Bothhost")
@@ -652,12 +674,10 @@ async def restore_counter_from_channel(session):
 
 # ---------------------------------------------------------------- подписка на канал
 
-sub_cache = {}   # user_id -> (is_sub, ts)
+sub_cache = {}
 
 
 async def is_subscriber(session, user_id):
-    """Проверяет подписку пользователя на канал через GET /chats/{cid}/members.
-    Если проверить не удалось (ошибка API) — не блокируем, разрешаем и логируем."""
     uid = int(user_id or 0)
     if not uid:
         return True
@@ -685,7 +705,7 @@ async def is_subscriber(session, user_id):
         else:
             log.warning(f"[SUBSCRIBE] список участников не получен: status={status} — "
                         f"пользователь {uid} пропущен без проверки")
-            ok = True   # fail-open: блокировать пользователей из-за сбоя API нельзя
+            ok = True
     except Exception as e:
         log.error(f"[SUBSCRIBE] ошибка проверки подписки: {e}")
         ok = True
@@ -710,161 +730,112 @@ def dedupe(items):
 
 
 def vri_sort_key(it):
-    """Ключ сортировки по дате поверки (свежие сверху)."""
     d = str(it.get("verification_date") or "")
     m = re.match(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", d)
     return (f"{m.group(3)}{m.group(2)}{m.group(1)}" if m else "")
 
 
 async def vri_search(session, f):
-    """Поиск поверок. Сначала СЕРВЕРНЫЙ комбинированный фильтр (номер+тип+даты),
-    затем вариации типа, для короткого номера — номер+год. Локальный фильтр включается
-    только когда результатов больше, чем влезает в сообщение. Фолбэк «только по зав. №» —
-    только когда кроме номера ничего не задано. Чужие номера не показываются никогда."""
+    """Поиск поверок: ВСЕ введённые данные уходят СЕРВЕРНЫМИ фильтрами в ФГИС
+    (номер, тип, даты, поверитель) — АРШИН сам сортирует и фильтрует.
+    Без даты — серверный перебор лет: ФГИС без дат ищет только свежие записи
+    (проверено: 10313157 без дат — 0, с датами 2024 — найдено).
+    Локальный фильтр применяется только чтобы уместить результаты в сообщение."""
     items_all = []
     any_used = False
     refine = ""
+
+    def strict_num(its):
+        return [it for it in its
+                if str(it.get("mi_number", "")).strip() == f["num"].strip()]
+
+    async def fetch(p):
+        nonlocal any_used
+        status, data = await fgis_get(session, "/eapi/vri", p)
+        if status != 200:
+            return 0, []
+        any_used = True   # ФГИС ответил — отличаем от сетевого сбоя
+        r = data.get("result") or {}
+        cnt = int(r.get("count") or 0)
+        if cnt > GUARD_COUNT:
+            log.info(f"[ARSHIN] count={cnt} — фильтры не применились, шаг пропущен")
+            return cnt, []
+        its = r.get("items") or []
+        if cnt > 0:
+            log.info(f"[ARSHIN] найдено {cnt}: "
+                     f"{log_json({k: v for k, v in p.items() if k != 'rows'}, 250)}")
+        return cnt, its
+
+    async def fetch_all(p):
+        """Запрос + пагинация по PAGE_ROWS до NUM_MAX_ITEMS."""
+        nonlocal items_all
+        cnt, its = await fetch(p)
+        if not its:
+            return cnt
+        items_all = dedupe(items_all + its)
+        start, pages = PAGE_ROWS, 1
+        while start < min(cnt, NUM_MAX_ITEMS) and pages < NUM_MAX_PAGES:
+            c2, its2 = await fetch(dict(p, start=start))
+            if not its2:
+                break
+            items_all = dedupe(items_all + its2)
+            start += PAGE_ROWS
+            pages += 1
+        return cnt
+
     if f["num"]:
         has_extra = bool(f["type_"] or f["name"] or f["org"] or f["date"])
-        short_num = len(f["num"].strip()) <= 4
+        tvs = type_variants(f["type_"])[:4] if f["type_"] else [None]
+        if f["date"]:
+            dranges = [(f["date"][0], f["date"][1])]
+        else:
+            dranges = [(f"{y}-01-01", f"{y}-12-31") for y in year_list()]
 
-        def strict_num(its):
-            return [it for it in its
-                    if str(it.get("mi_number", "")).strip() == f["num"].strip()]
+        def base_p(tv, d0, d1, with_org=True):
+            p = {"mi_number": f["num"], "rows": PAGE_ROWS,
+                 "verification_date_start": d0, "verification_date_end": d1}
+            if tv:
+                p["mit_notation"] = tv
+            if with_org and f["org"]:
+                p["org_title"] = f["org"]
+            return p
 
-        async def paginate(base_params):
-            """Добирает страницы одного запроса; смещение растёт на PAGE_ROWS за страницу."""
-            nonlocal items_all
-            cnt = int(base_params.get("_count") or 0)
-            start, pages = PAGE_ROWS, 1
-            while start < min(cnt, NUM_MAX_ITEMS) and pages < NUM_MAX_PAGES:
-                p2 = {k: v for k, v in base_params.items() if k != "_count"}
-                p2["start"] = start
-                s2, d2 = await fgis_get(session, "/eapi/vri", p2)
-                if s2 != 200:
-                    break
-                its2 = ((d2.get("result") or {}).get("items")) or []
-                if not its2:
-                    break
-                items_all = dedupe(items_all + its2)
-                start += PAGE_ROWS
-                pages += 1
-
-        # --- шаг 1: серверный комбинированный запрос: номер + тип (+ даты) ---
-        if f["type_"]:
-            for tv in type_variants(f["type_"])[:4]:
-                p = {"mi_number": f["num"], "mit_notation": tv, "rows": PAGE_ROWS}
-                if f["date"]:
-                    p["verification_date_start"] = f["date"][0]
-                    p["verification_date_end"] = f["date"][1]
-                status, data = await fgis_get(session, "/eapi/vri", p)
-                if status == 200:
-                    r = data.get("result") or {}
-                    cnt = int(r.get("count") or 0)
-                    if cnt > GUARD_COUNT:
-                        log.info(f"[ARSHIN] номер+тип «{tv}»: count={cnt} — фильтры не применились")
-                        continue
-                    its = r.get("items") or []
-                    if cnt > 0:
-                        any_used = True
-                        log.info(f"[ARSHIN] номер+тип «{tv}»: найдено {cnt}")
-                        items_all = dedupe(items_all + its)
-                        if cnt > PAGE_ROWS:
-                            p["_count"] = cnt
-                            await paginate(p)
+        for d0, d1 in dranges:
+            for tv in tvs:
+                await fetch_all(base_p(tv, d0, d1))
+                if items_all:
+                    break   # в этом году серверная связка нашла записи — вариант типа годится
+            if len(items_all) >= NUM_MAX_ITEMS:
+                break
+        # если поверитель в серверном фильтре всё отсёк (или параметр не поддержан) — повтор без него
+        if not items_all and f["org"]:
+            log.info("[ARSHIN] повтор без org_title — параметр мог не примениться")
+            for d0, d1 in dranges:
+                for tv in tvs:
+                    await fetch_all(base_p(tv, d0, d1, with_org=False))
+                    if items_all:
                         break
-        # --- шаг 2: номер + даты (тип не указан или серверно не дал результата) ---
-        if not items_all:
-            if f["date"]:
-                p = {"mi_number": f["num"], "rows": PAGE_ROWS,
-                     "verification_date_start": f["date"][0],
-                     "verification_date_end": f["date"][1]}
-                status, data = await fgis_get(session, "/eapi/vri", p)
-                if status == 200:
-                    r = data.get("result") or {}
-                    cnt = int(r.get("count") or 0)
-                    if 0 < cnt <= GUARD_COUNT:
-                        any_used = True
-                        log.info(f"[ARSHIN] номер + дата: найдено {cnt}")
-                        items_all = r.get("items") or []
-                        if cnt > PAGE_ROWS:
-                            p["_count"] = cnt
-                            await paginate(p)
-            elif short_num:
-                # короткий номер: ФГИС отдаёт тысячи записей — серверно режем по годам
-                for y in year_list():
-                    p = {"mi_number": f["num"], "rows": PAGE_ROWS,
-                         "verification_date_start": f"{y}-01-01",
-                         "verification_date_end": f"{y}-12-31"}
-                    status, data = await fgis_get(session, "/eapi/vri", p)
-                    if status == 200:
-                        r = data.get("result") or {}
-                        cnt = int(r.get("count") or 0)
-                        if cnt > GUARD_COUNT:
-                            log.info(f"[ARSHIN] год {y}: count={cnt} — фильтры не применились")
-                            continue
-                        its = r.get("items") or []
-                        if cnt > 0:
-                            any_used = True
-                            log.info(f"[ARSHIN] год {y}: найдено {cnt}")
-                            items_all = dedupe(items_all + its)
-                            if len(items_all) >= NUM_MAX_ITEMS:
-                                break
-            else:
-                # длинный номер достаточно уникален — все годы одним запросом
-                status, data = await fgis_get(session, "/eapi/vri",
-                                              {"mi_number": f["num"], "rows": PAGE_ROWS})
-                if status == 200:
-                    r = data.get("result") or {}
-                    cnt = int(r.get("count") or 0)
-                    if cnt <= GUARD_COUNT:
-                        any_used = True
-                        items_all = r.get("items") or []
-                        log.info(f"[ARSHIN] номер без даты: найдено {cnt}")
-                        if cnt > PAGE_ROWS:
-                            await paginate({"mi_number": f["num"], "rows": PAGE_ROWS, "_count": cnt})
-        # --- шаг 3: ничего не нашлось, а кроме номера ничего не задано — только номер ---
-        if not items_all and not has_extra:
-            status, data = await fgis_get(session, "/eapi/vri",
-                                          {"mi_number": f["num"], "rows": PAGE_ROWS})
-            if status == 200:
-                r = data.get("result") or {}
-                cnt = int(r.get("count") or 0)
-                if cnt <= GUARD_COUNT:
-                    any_used = True
-                    items_all = r.get("items") or []
-                    if cnt > PAGE_ROWS:
-                        await paginate({"mi_number": f["num"], "rows": PAGE_ROWS, "_count": cnt})
+                if len(items_all) >= NUM_MAX_ITEMS:
+                    break
         if any_used:
             items_all = strict_num(items_all)
         if not items_all:
             if has_extra:
-                refine = (f"По зав. № {f['num']} ничего не найдено с указанными параметрами.\n"
-                          "Проверьте тип/наименование/дату или уберите лишние параметры — "
-                          "поиск по номеру идёт по всем годам.")
+                refine = (f"По зав. № {f['num']} ничего не найдено с указанными параметрами "
+                          f"(проверено за {YEAR_BACK} лет).\n"
+                          "Проверьте тип/наименование/поверителя или уберите лишние параметры.")
                 log.info("[ARSHIN] серверный поиск по номеру не дал результата — прошу уточнить")
             return any_used, [], refine
-        # тип проверяем всегда: если серверно тип не совпал — честно просим уточнить
-        type_ok = items_all
-        if f["type_"]:
-            tvars = type_variants(f["type_"])
-            type_ok = [it for it in items_all if type_match(it, tvars)]
-            if not type_ok:
-                refine = (f"По зав. № {f['num']} найдено {len(items_all)} записей, "
-                          f"но ни одна не совпадает с типом «{f['type_']}».\n"
-                          "Уточните тип, добавьте год или уберите тип — покажу всё по номеру.")
-                log.info("[ARSHIN] тип не совпал с найденными записями — прошу уточнить")
-                return any_used, [], refine
-        # серверных результатов немного — влезают в сообщение, локальный фильтр не нужен
-        if len(type_ok) <= RESULTS_LIMIT:
-            kept = type_ok
+        # локальный фильтр — только чтобы уместить результаты в сообщение
+        if len(items_all) <= RESULTS_LIMIT:
+            kept = items_all
         else:
-            kept = local_filter(type_ok, f, "vri")
+            kept = local_filter(items_all, {"num": "", "type_": "", "name": f["name"],
+                                            "org": f["org"], "mit_num": "", "date": None}, "vri")
             if not kept:
-                # наименование/поверитель сузили до нуля — показываем серверный результат
-                kept = type_ok[:RESULTS_LIMIT]
+                kept = items_all[:RESULTS_LIMIT]
         return any_used, kept, refine
-    # --- без номера: перебор лет, результаты объединяются ---
+    # --- без номера: перебор лет серверно, результаты объединяются ---
     for y in year_list():
         if f["date"] and str(y) not in (f["date"][0][:4], f["date"][1][:4]):
             continue
@@ -876,43 +847,31 @@ async def vri_search(session, f):
                       "verification_date_end": f"{y}-12-31"}
         if f["type_"]:
             for tv in type_variants(f["type_"])[:4]:
-                p = dict(p_base, mit_notation=tv)
-                status, data = await fgis_get(session, "/eapi/vri", p)
-                if status == 200:
-                    r = data.get("result") or {}
-                    cnt = int(r.get("count") or 0)
-                    if cnt > GUARD_COUNT:
-                        log.info(f"[ARSHIN] год {y}, тип «{tv}»: count={cnt} — фильтры не применились")
-                        continue
-                    its = r.get("items") or []
-                    if cnt > 0:
-                        any_used = True
-                        log.info(f"[ARSHIN] год {y}, тип «{tv}»: найдено {cnt}")
-                        items_all = dedupe(items_all + its)
-                        break
-                elif status in (0, 408):
-                    any_used = True
+                p = dict(p_base, mit_notation=tv, rows=PAGE_ROWS)
+                if f["org"]:
+                    p["org_title"] = f["org"]
+                cnt, its = await fetch(p)
+                if its:
+                    items_all = dedupe(items_all + its)
+                    if cnt > PAGE_ROWS:
+                        await fetch_all(p)
+                    break
         elif f["name"] or f["org"]:
             p = dict(p_base, rows=PAGE_ROWS)
             if f["org"]:
                 p["org_title"] = f["org"]
-            status, data = await fgis_get(session, "/eapi/vri", p)
-            if status == 200:
-                r = data.get("result") or {}
-                cnt = int(r.get("count") or 0)
-                if cnt <= GUARD_COUNT:
-                    its = r.get("items") or []
-                    if cnt > 0:
-                        any_used = True
-                        log.info(f"[ARSHIN] год {y}: найдено {cnt}")
-                        items_all = dedupe(items_all + its)
-        if len(items_all) >= RESULTS_LIMIT:
+            cnt, its = await fetch(p)
+            if its:
+                items_all = dedupe(items_all + its)
+                if cnt > PAGE_ROWS:
+                    await fetch_all(p)
+        if len(items_all) >= NUM_MAX_ITEMS:
             break
     return any_used, dedupe(items_all), refine
 
 
 async def mit_search(session, f):
-    """Госреестр: сначала поиск всеми терминами сразу, затем по одному (проверено на практике)."""
+    """Госреестр: сначала поиск всеми терминами сразу, затем по одному (без дублей)."""
     variants = type_variants(f["type_"]) if f["type_"] else []
     terms = []
     if f["mit_num"]:
@@ -926,12 +885,23 @@ async def mit_search(session, f):
         terms.append(f["org"])
     if not terms:
         return False, []
-    qs = [" ".join(terms[:3])] + terms   # сначала всё вместе, потом по одному
+    qs, seen_q = [], set()
+
+    def add_q(q):
+        ql = (q or "").lower().strip()
+        if ql and ql not in seen_q:
+            seen_q.add(ql)
+            qs.append(q)
+
+    add_q(" ".join(terms[:3]))   # сначала всё вместе
+    for t in terms:
+        add_q(t)
     items_all = []
     any_used = False
     for q in qs:
         status, data = await fgis_get(session, "/eapi/mit", {"search": q, "rows": PAGE_ROWS})
         if status == 200:
+            any_used = True
             r = data.get("result") or {}
             cnt = int(r.get("count") or 0)
             its = r.get("items") or []
@@ -939,7 +909,6 @@ async def mit_search(session, f):
                 log.info(f"[ARSHIN] mit search «{q}»: count={cnt} — фильтры не применились")
                 continue
             if cnt > 0:
-                any_used = True
                 log.info(f"[ARSHIN] mit search «{q}»: найдено {cnt}")
                 items_all = dedupe(items_all + its)
                 if len(items_all) >= RESULTS_LIMIT:
@@ -954,21 +923,15 @@ async def run_cert_search(session, chat_id, st, cert):
     vri_id = cert_vri_id(cert)
     link = f"{FGIS}/cm/results/{vri_id}"
     item = None
-    # попытка 1: прямая запись /eapi/vri/{id}
+    # попытка 1: прямая запись (формат вложенный — нормализуем)
     status, data = await fgis_get(session, f"/eapi/vri/{vri_id}")
     log.info(f"[CERT] прямой запрос {vri_id}: status={status} resp={log_json(data, 300)}")
-    if status == 200 and isinstance(data, dict):
-        cand = data.get("result") if isinstance(data.get("result"), dict) else data
-        if cand and (cand.get("vri_id") or cand.get("result_docnum")):
-            item = cand
+    item = normalize_vri_direct(data)
     # попытка 1б: тот же номер без префикса «1-»
     if not item and vri_id.startswith("1-"):
         status, data = await fgis_get(session, f"/eapi/vri/{vri_id[2:]}")
         log.info(f"[CERT] прямой запрос {vri_id[2:]}: status={status} resp={log_json(data, 300)}")
-        if status == 200 and isinstance(data, dict):
-            cand = data.get("result") if isinstance(data.get("result"), dict) else data
-            if cand and (cand.get("vri_id") or cand.get("result_docnum")):
-                item = cand
+        item = normalize_vri_direct(data)
     # попытка 2: поиск по result_docnum
     if not item:
         status, data = await fgis_get(session, "/eapi/vri",
@@ -983,6 +946,8 @@ async def run_cert_search(session, chat_id, st, cert):
                         break
     if item:
         text = "✅ Запись о поверке найдена:\n\n" + fmt_vri_card(item)
+        if not item.get("vri_id"):
+            text += f"\n  🔗 [Запись о поверке]({link})"
     else:
         text = ("⚠️ Запись по свидетельству не найдена через API.\n"
                 f"Откройте её по прямой ссылке: [Запись о поверке]({link})\n"
@@ -1087,7 +1052,7 @@ async def on_message(session, msg):
         return
     st["last"] = time.time()
     if rec.get("chat_type") != "dialog":
-        return  # сообщения в канале/группе бот не комментирует
+        return
     owner = is_owner(user_id)
     if not owner and not st.get("entered"):
         await send_tracked(session, chat_id, st, GATE_TEXT, kbd([[link_btn(CHANNEL_LINK, "Открыть канал")]]))
@@ -1237,7 +1202,6 @@ async def cleanup_loop(session):
 
 
 async def session_loop(session):
-    """Напоминает в активных диалогах о закрытии сессии, если пользователь молчит."""
     while True:
         try:
             await asyncio.sleep(30)
@@ -1284,7 +1248,6 @@ async def delete_message(session, chat_id, mid):
 async def answer_callback(session, callback_id, text=""):
     if not callback_id:
         return
-    # официальный формат: callback_id — query-параметр, notification — в теле
     status, _ = await req(session, "POST", "/answers",
                           params={"callback_id": callback_id},
                           json_body={"notification": ""})
@@ -1340,7 +1303,6 @@ async def main():
             channel["chat_id"] = int(CHANNEL_ENV) if CHANNEL_ENV.lstrip("-").isdigit() else CHANNEL_ENV
         log.info(f"[CHANNEL] старт: chat_id={channel.get('chat_id')} form_mid={channel.get('form_mid')} "
                  f"счётчик={counter['count']} сессия={SESSION_MIN} мин, перебор лет={YEAR_BACK}")
-        # проверка доступности канала + список чатов бота (диагностика ID)
         if channel.get("chat_id"):
             status, data = await req(session, "GET", f"/chats/{channel['chat_id']}")
             if status == 200:
@@ -1416,27 +1378,27 @@ MENU_TEXT = ("🔬 Бот «Сведения о поверке СИ в АРШИ�
              "Сведения о поверке средства измерений и поиск типа СИ в Госреестре.\n\n"
              "Выберите направление поиска:")
 MENU_KBD = kbd([[
-    cb_btn("menu:vri", "Сведения о поверке СИ"),
+    cb_btn("menu:vri", "Поверке СИ"),
     cb_btn("menu:mit", "Госреестр СИ"),
 ]])
 
 FORM_VRI = ("🔬 Поиск сведений о поверке\n\n"
             "Введите через запятую всё, что известно:\n"
             "• зав. № — номер прибора (главный фильтр, ищет по всем годам)\n"
-            "• тип или обозначение — например РМТ 79\n"
+            "• тип или обозначение — например РМТ\n"
             "• наименование — например манометр\n"
             "• дата поверки — 2025, 11.2024, ноябрь 2025 или 25.03.2025\n"
-            "• поверитель — можно частично: цсм Татарстан\n\n"
+            "• поверитель — можно частично: Ростест\n\n"
             "Метка необязательна, регистр не важен.\n"
-            "Пример: 12222, манометр, 2025, цсм Татарстан")
+            "Пример: 12222, манометр, 2025, Ростест")
 
 FORM_MIT = ("📦 Поиск в Госреестре СИ\n\n"
             "Введите через запятую всё, что известно:\n"
             "• номер Госреестра — например 77865-20\n"
-            "• тип или обозначение — например ЭЛЕМЕР\n"
+            "• тип или обозначение — например РМТ\n"
             "• наименование — например манометр\n\n"
             "Метка необязательна, регистр не важен.\n"
-            "Пример: 77865-20 или манометр, 2024")
+            "Пример: 77865-20 или РМТ, 2024")
 
 GATE_TEXT = ("👋 Этот бот работает через канал.\n\n"
              "Откройте закреплённую форму в канале «Метрология.рф» и нажмите нужную кнопку — "
