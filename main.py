@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX). BUILD 2026-12-22-16.2
+Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX). BUILD 2026-12-23-16.3
 
 Возможности:
 - поиск записей о поверке (/eapi/vri) и типов СИ в Госреестре (/eapi/mit);
@@ -10,10 +10,10 @@
 - сессия личного чата: через SESSION_MINUTES минут прямые запросы закрываются;
 - автоочистка личного чата: бот удаляет свои сообщения по таймеру;
 - поиск по свидетельству о поверке (номер -> прямая ссылка на запись);
-- при зав. № сначала СЕРВЕРНЫЙ комбинированный фильтр (номер+тип+даты),
-  остальное — сужает; локальный фильтр включается только при переполнении;
+- при зав. № сначала СЕРВЕРНЫЙ комбинированный фильтр (номер+тип+даты);
 - для короткого номера без типа — серверно номер+год, перебор последних лет;
 - фолбэк «только по зав. №» — только когда кроме номера ничего не задано;
+- Госреестр: сначала поиск всеми терминами сразу, потом по одному;
 - без даты поиск поверок идёт за последние YEAR_BACK лет с объединением результатов;
 - guard: если ФГИС не применил фильтры (count > 100000), шаг пропускается;
 - ретраи на 408/таймаут/502/503/504 (3 попытки), таймаут ФГИС 12 с;
@@ -66,7 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COUNTER_FILE = os.path.join(HERE, "counter.json")
 CHANNEL_FILE = os.path.join(HERE, "channel.json")
 
-BUILD = "BUILD 2026-12-22-16.2"
+BUILD = "BUILD 2026-12-23-16.3"
 
 try:
     import aiohttp
@@ -222,6 +222,14 @@ ORG_WORDS = {
     "ип", "нпп", "цсм", "нии", "фнц", "фгу", "муп", "гбу", "центр",
     "лаборатория", "метрологи", "метрология", "филиал", "институт",
 }
+COMMON_NAMES = {
+    "манометр", "мановакуумметр", "весы", "термометр", "гигрометр",
+    "термогигрометр", "дифманометр", "вакуумметр", "напоромер", "тягомер",
+    "уровнемер", "расходомер", "счетчик", "счётчик", "датчик", "мультиметр",
+    "калибратор", "осциллограф", "вольтметр", "амперметр", "омметр",
+    "частотомер", "секундомер", "штангенциркуль", "микрометр", "линейка",
+    "влагомер", "термопреобразователь", "преобразователь", "коллектор",
+}
 LABEL_PATS = [
     ("num",     r"зав(?:одской)?\s*№"),
     ("type_",   r"(?:тип|модель)"),
@@ -368,6 +376,13 @@ def parse_query(text, mode):
             if not f["num"]:
                 f["num"] = tok
             continue
+        if tok.lower() in COMMON_NAMES:
+            if not f["name"]:
+                f["name"] = tok
+            continue
+        if not f["type_"] and len(tok) <= 4 and tok.isalpha():
+            f["type_"] = tok
+            continue
         if looks_type(tok):
             if not f["type_"]:
                 f["type_"] = tok
@@ -377,7 +392,8 @@ def parse_query(text, mode):
         elif not f["org"]:
             f["org"] = tok
     # умные поправки (только для неметок)
-    if f["type_"] and "type_" not in labeled and not looks_type(f["type_"]):
+    if f["type_"] and "type_" not in labeled and not looks_type(f["type_"]) \
+            and f["type_"].lower() not in COMMON_NAMES:
         if not f["name"]:
             f["name"], f["type_"] = f["type_"], ""
     if f["name"] and "name" not in labeled and looks_type(f["name"]) and not f["type_"]:
@@ -717,10 +733,10 @@ async def vri_search(session, f):
                     if str(it.get("mi_number", "")).strip() == f["num"].strip()]
 
         async def paginate(base_params):
-            """Добирает страницы одного запроса (параметр start)."""
+            """Добирает страницы одного запроса; смещение растёт на PAGE_ROWS за страницу."""
             nonlocal items_all
             cnt = int(base_params.get("_count") or 0)
-            start, pages = len(items_all), 1
+            start, pages = PAGE_ROWS, 1
             while start < min(cnt, NUM_MAX_ITEMS) and pages < NUM_MAX_PAGES:
                 p2 = {k: v for k, v in base_params.items() if k != "_count"}
                 p2["start"] = start
@@ -728,11 +744,11 @@ async def vri_search(session, f):
                 if s2 != 200:
                     break
                 its2 = ((d2.get("result") or {}).get("items")) or []
-                new = dedupe(items_all + its2)
-                if not its2 or len(new) == len(items_all):
+                if not its2:
                     break
-                items_all = new
-                start, pages = len(items_all), pages + 1
+                items_all = dedupe(items_all + its2)
+                start += PAGE_ROWS
+                pages += 1
 
         # --- шаг 1: серверный комбинированный запрос: номер + тип (+ даты) ---
         if f["type_"]:
@@ -896,20 +912,21 @@ async def vri_search(session, f):
 
 
 async def mit_search(session, f):
-    """Госреестр ищем только полнотекстовым search (проверено на практике)."""
+    """Госреестр: сначала поиск всеми терминами сразу, затем по одному (проверено на практике)."""
     variants = type_variants(f["type_"]) if f["type_"] else []
-    qs = []
+    terms = []
     if f["mit_num"]:
-        qs.append(f["mit_num"])
+        terms.append(f["mit_num"])
     if f["num"]:
-        qs.append(f["num"])
-    qs.extend(variants[:4])
+        terms.append(f["num"])
+    terms.extend(variants[:2])
     if f["name"]:
-        qs.append(f["name"])
+        terms.append(f["name"])
     if f["org"]:
-        qs.append(f["org"])
-    if not qs:
+        terms.append(f["org"])
+    if not terms:
         return False, []
+    qs = [" ".join(terms[:3])] + terms   # сначала всё вместе, потом по одному
     items_all = []
     any_used = False
     for q in qs:
@@ -939,10 +956,19 @@ async def run_cert_search(session, chat_id, st, cert):
     item = None
     # попытка 1: прямая запись /eapi/vri/{id}
     status, data = await fgis_get(session, f"/eapi/vri/{vri_id}")
+    log.info(f"[CERT] прямой запрос {vri_id}: status={status} resp={log_json(data, 300)}")
     if status == 200 and isinstance(data, dict):
         cand = data.get("result") if isinstance(data.get("result"), dict) else data
         if cand and (cand.get("vri_id") or cand.get("result_docnum")):
             item = cand
+    # попытка 1б: тот же номер без префикса «1-»
+    if not item and vri_id.startswith("1-"):
+        status, data = await fgis_get(session, f"/eapi/vri/{vri_id[2:]}")
+        log.info(f"[CERT] прямой запрос {vri_id[2:]}: status={status} resp={log_json(data, 300)}")
+        if status == 200 and isinstance(data, dict):
+            cand = data.get("result") if isinstance(data.get("result"), dict) else data
+            if cand and (cand.get("vri_id") or cand.get("result_docnum")):
+                item = cand
     # попытка 2: поиск по result_docnum
     if not item:
         status, data = await fgis_get(session, "/eapi/vri",
@@ -990,7 +1016,13 @@ async def run_search(session, chat_id, st, fields, mode):
         shown = sorted(items, key=vri_sort_key, reverse=True)[:RESULTS_LIMIT]
     else:
         kept = local_filter(items, fields, "mit")
-        if not kept and items and not fields["num"]:
+        if not kept and items and (fields["type_"] or fields["name"] or fields["org"]):
+            refine2 = (f"Найдено {len(items)} записей в Госреестре, но ни одна не совпадает "
+                       "с указанными параметрами. Попробуйте убрать одно из слов.")
+            await send_tracked(session, chat_id, st, refine2, CLEAN_KBD)
+            await update_channel_form(session)
+            return
+        if not kept and items:
             kept = items[:RESULTS_LIMIT]
         if not kept:
             await send_tracked(session, chat_id, st, "Ничего не найдено.", CLEAN_KBD)
