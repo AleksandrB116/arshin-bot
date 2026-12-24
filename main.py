@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX). BUILD 2026-12-23-16.4
+Бот «Сведения о поверке СИ в АРШИН» для MAX (Bot API MAX). BUILD 2026-12-24-18.1
 
 Возможности:
 - поиск записей о поверке (/eapi/vri) и типов СИ в Госреестре (/eapi/mit);
@@ -49,7 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COUNTER_FILE = os.path.join(HERE, "counter.json")
 CHANNEL_FILE = os.path.join(HERE, "channel.json")
 
-BUILD = "BUILD 2026-12-23-16.4"
+BUILD = "BUILD 2026-12-24-18.1"
 
 try:
     import aiohttp
@@ -1320,8 +1320,22 @@ async def main():
         except Exception as e:
             log.error(f"[CHANNEL] ошибка списка чатов: {e}")
         await restore_counter_from_channel(session)
-        if channel.get("chat_id") and not channel.get("form_mid"):
-            await publish_channel_form(session, channel["chat_id"])
+        if channel.get("chat_id"):
+            if channel.get("form_mid"):
+                # проверка живости формы: пробуем обновить счётчик
+                status, data = await req(session, "PUT", "/messages",
+                                         params={"chat_id": channel["chat_id"],
+                                                 "message_id": channel["form_mid"]},
+                                         json_body={"text": channel_form_text(),
+                                                    "attachments": channel_kbd()})
+                if status == 200:
+                    log.info(f"[CHANNEL] форма жива, счётчик {counter['count']}")
+                else:
+                    log.warning(f"[CHANNEL] форма не отвечает (status={status}) — публикую новую")
+                    channel["form_mid"] = None
+                    save_channel()
+            if not channel.get("form_mid"):
+                await publish_channel_form(session, channel["chat_id"])
         asyncio.create_task(cleanup_loop(session))
         asyncio.create_task(session_loop(session))
         marker = None
